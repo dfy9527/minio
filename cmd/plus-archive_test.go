@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/hex"
+	"hash/crc32"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -87,6 +88,44 @@ func TestPlusArchive(t *testing.T) {
 			get(path, true, 200, ciphertext)
 			get(path+"/"+name, true, 200, []byte(content))
 			get(path+"/"+name, false, 403, nil)
+			if kind == "zip" {
+				// Corrupt only the encrypted local header, leaving the directory intact.
+				header := bytes.Clone(ciphertext)
+				header[0] ^= 1
+				put("bad-header.enc", header, map[string]string{"x-amz-meta-secret": "zip"})
+				get("bad-header.enc/"+name, true, 400, nil)
+				// Tamper with the central directory CRC and leave the compressed data intact.
+				crc := bytes.Clone(ciphertext)
+				pos := bytes.Index(buf.Bytes(), []byte{'P', 'K', 1, 2})
+				if pos < 0 {
+					t.Fatal("missing central directory")
+				}
+				crc[pos+16] ^= 1
+				put("bad-crc.enc", crc, map[string]string{"x-amz-meta-secret": "zip"})
+				get("bad-crc.enc/"+name, true, 400, nil)
+			}
 		}
 	}})
+}
+
+func TestPlusZIPIntegrity(t *testing.T) {
+	data := bytes.Repeat([]byte("abcd"), 65536)
+	for _, bad := range []bool{false, true} {
+		sum := crc32.ChecksumIEEE(data)
+		if bad {
+			sum++
+		}
+		var dst bytes.Buffer
+		n, err := streamZIPEntry(&dst, bytes.NewReader(data), int64(len(data)), sum)
+		if bad && (err == nil || n >= int64(len(data))) {
+			t.Fatal("bad checksum accepted")
+		}
+		if !bad && (err != nil || !bytes.Equal(dst.Bytes(), data)) {
+			t.Fatal("unexpected payload", err)
+		}
+	}
+	var dst bytes.Buffer
+	if _, err := streamZIPEntry(&dst, bytes.NewReader(data[:32]), 33, 0); err == nil {
+		t.Fatal("short entry accepted")
+	}
 }

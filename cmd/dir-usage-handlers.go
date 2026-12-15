@@ -31,16 +31,12 @@ func (a adminAPIHandlers) DirectoryUsageHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 	fail := func(err error) { writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL) }
-	if _, err := api.GetBucketInfo(ctx, req.Bucket, BucketOptions{}); err != nil {
-		fail(err)
-		return
-	}
 	s := activeUsage.Load()
 	if s == nil {
 		fail(errServerNotInitialized)
 		return
 	}
-	ctx, release, err := s.lock(ctx, "publish/"+req.Bucket, true)
+	ctx, release, err := s.lock(ctx, "view/"+req.Bucket, true)
 	if err != nil {
 		fail(err)
 		return
@@ -52,6 +48,13 @@ func (a adminAPIHandlers) DirectoryUsageHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 	if t.manifest.Generation == "" {
+		// GetBucketInfo fans out to every peer, including offline nodes.
+		// Existing snapshots are protected by the bucket deletion barrier.
+		if _, err := api.GetBucketInfo(ctx, req.Bucket, BucketOptions{}); err != nil {
+			fail(err)
+			return
+		}
+
 		writeSuccessResponseJSON(w, []byte(`{"status":"uninitialized"}`))
 		return
 	}

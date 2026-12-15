@@ -2129,7 +2129,12 @@ func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, op
 			return e
 		}
 		defer release()
-		ctx = locked
+		view, releaseView, e := usage.lock(locked, "view/"+bucket, false)
+		if e != nil {
+			return e
+		}
+		defer releaseView()
+		ctx = view
 	}
 	err := z.s3Peer.DeleteBucket(ctx, bucket, opts)
 	if err == nil || isErrBucketNotFound(err) {

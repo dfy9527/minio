@@ -19,10 +19,10 @@ package cmd
 
 import (
 	"archive/tar"
-	"bytes"
-	"compress/flate"
+	"archive/zip"
 	"context"
-	"encoding/binary"
+	"hash/crc32"
+
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
@@ -39,6 +39,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -3648,6 +3649,22 @@ func (api objectAPIHandlers) getDecryptedObjectHandler(ctx context.Context, obje
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
 			return
 		}
+		// Pin one object for all subsequent ranges, including unversioned
+		// buckets. Re-read metadata under the lock after probing the path.
+		lock := objectAPI.NewNSLock(bucket, candidate)
+		lc, e := lock.GetRLock(ctx, globalOperationTimeout)
+		if e != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, e), r.URL)
+			return
+		}
+		defer lock.RUnlock(lc)
+		ctx = lc.Context()
+		opts.NoLock = true
+		info, err = objectAPI.GetObjectInfo(ctx, bucket, candidate, opts)
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
 		opts.VersionID = info.VersionID
 		for k, v := range info.UserDefined {
 			if strings.EqualFold(k, "x-amz-meta-secret") {
@@ -3699,346 +3716,146 @@ func (api objectAPIHandlers) getDecryptedObjectHandler(ctx context.Context, obje
 	}
 }
 
-// handleDecryptedZIPExtraction 处理解密后的 ZIP 文件提取
-// 使用 SM4-CTR 随机访问特性 + HTTP Range 请求，只下载需要的片段
-func (api objectAPIHandlers) handleDecryptedZIPExtraction(ctx context.Context, objectAPI ObjectLayer, bucket, zipPath, objectPath string, archiveSize int64, w http.ResponseWriter, r *http.Request, opts ObjectOptions, ctrKey, ctrIV []byte) {
-	// 阶段1：获取并解密尾部数据，解析 EOCD → Central Directory
-	tailStart := int64(0)
-	if archiveSize > 65536 {
-		tailStart = archiveSize - 65536
+// ctrArchiveReader services archive/zip's small random reads with a bounded
+// read-ahead block. The directory parser has its own cumulative read budget.
+type ctrArchiveReader struct {
+	size, start, budget int64
+	block               []byte
+	read                func(int64, []byte) error
+	mu                  sync.Mutex
+}
+
+func (a *ctrArchiveReader) ReadAt(p []byte, off int64) (int, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if off < 0 {
+		return 0, zip.ErrFormat
 	}
-
-	rs := &HTTPRangeSpec{Start: tailStart, End: archiveSize - 1}
-	gr, err := objectAPI.GetObjectNInfo(ctx, bucket, zipPath, rs, nil, opts)
-	if err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
-	}
-	defer gr.Close()
-
-	decReader, err := crypto.NewCTRDecryptReaderAt(gr, ctrKey, ctrIV, tailStart)
-	if err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
-	}
-	tailData, err := io.ReadAll(decReader)
-	if err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
-	}
-
-	// 从尾部数据反向扫描 EOCD 签名 0x06054b50
-	eocdOffset := findEOCDSignature(tailData)
-	if eocdOffset < 0 {
-		writeErrorResponse(ctx, w, toAPIError(ctx, errors.New("invalid ZIP: EOCD not found")), r.URL)
-		return
-	}
-	eocdData := tailData[eocdOffset:]
-
-	// 解析 EOCD
-	if len(eocdData) < 22 {
-		writeErrorResponse(ctx, w, toAPIError(ctx, errors.New("invalid ZIP: truncated EOCD")), r.URL)
-		return
-	}
-	rawCDOffset := binary.LittleEndian.Uint32(eocdData[16:20])
-	rawCDSize := binary.LittleEndian.Uint32(eocdData[12:16])
-	rawCDEntryCount := binary.LittleEndian.Uint16(eocdData[8:10])
-	rawTotalEntries := binary.LittleEndian.Uint16(eocdData[10:12])
-
-	cdOffset := int64(rawCDOffset)
-	cdSize := int64(rawCDSize)
-	cdEntryCount := int(rawCDEntryCount)
-
-	// ZIP64 检测：32-bit 值 = 0xFFFFFFFF 或 16-bit = 0xFFFF 表示 ZIP64 扩展
-	needZip64 := rawCDOffset == 0xFFFFFFFF || rawCDSize == 0xFFFFFFFF ||
-		rawCDEntryCount == 0xFFFF || rawTotalEntries == 0xFFFF
-
-	if needZip64 {
-		if eocdOffset < 20 {
-			writeErrorResponse(ctx, w, toAPIError(ctx, errors.New("invalid ZIP64: locator not in tail data")), r.URL)
-			return
+	n := 0
+	for len(p) > 0 {
+		if off >= a.size {
+			return n, io.EOF
 		}
-		locData := tailData[eocdOffset-20 : eocdOffset]
-		if binary.LittleEndian.Uint32(locData[0:4]) != 0x07064b50 {
-			writeErrorResponse(ctx, w, toAPIError(ctx, errors.New("invalid ZIP64: locator signature not found")), r.URL)
-			return
-		}
-		zip64RecordOffset := int64(binary.LittleEndian.Uint64(locData[8:16]))
-
-		if zip64RecordOffset < 0 || zip64RecordOffset > archiveSize-56 {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidRequest), r.URL)
-			return
-		}
-		zip64InTail := zip64RecordOffset - tailStart
-		var zip64Rec []byte
-		if zip64InTail >= 0 && zip64InTail+56 <= int64(len(tailData)) {
-			zip64Rec = tailData[zip64InTail:]
-		} else {
-			rsZ64 := &HTTPRangeSpec{Start: zip64RecordOffset, End: zip64RecordOffset + 55}
-			grZ64, err := objectAPI.GetObjectNInfo(ctx, bucket, zipPath, rsZ64, nil, opts)
-			if err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				return
-			}
-			defer grZ64.Close()
-			decZ64, err := crypto.NewCTRDecryptReaderAt(grZ64, ctrKey, ctrIV, zip64RecordOffset)
-			if err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				return
-			}
-			zip64Rec, err = io.ReadAll(decZ64)
-			if err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				return
-			}
-		}
-
-		if binary.LittleEndian.Uint32(zip64Rec[0:4]) != 0x06064b50 {
-			writeErrorResponse(ctx, w, toAPIError(ctx, errors.New("invalid ZIP64: record signature not found")), r.URL)
-			return
-		}
-
-		if rawCDSize == 0xFFFFFFFF {
-			cdSize = int64(binary.LittleEndian.Uint64(zip64Rec[40:48]))
-		}
-		if rawCDOffset == 0xFFFFFFFF {
-			cdOffset = int64(binary.LittleEndian.Uint64(zip64Rec[48:56]))
-		}
-		if rawCDEntryCount == 0xFFFF || rawTotalEntries == 0xFFFF {
-			cdEntryCount = int(binary.LittleEndian.Uint64(zip64Rec[32:40]))
-		}
-	}
-
-	// 获取 Central Directory 数据
-	if cdOffset < 0 || cdSize <= 0 || cdSize > archiveSize-cdOffset || cdEntryCount < 0 {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidRequest), r.URL)
-		return
-	}
-	var cdData []byte
-	cdInTailStart := cdOffset - tailStart
-	if cdInTailStart >= 0 && cdInTailStart+cdSize <= int64(len(tailData)) {
-		cdData = tailData[cdInTailStart : cdInTailStart+cdSize]
-	} else {
-		// CD 不在尾部数据中，需要额外 Range 请求
-		rsCD := &HTTPRangeSpec{Start: cdOffset, End: cdOffset + cdSize - 1}
-		grCD, err := objectAPI.GetObjectNInfo(ctx, bucket, zipPath, rsCD, nil, opts)
-		if err != nil {
-			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-			return
-		}
-		defer grCD.Close()
-		decCD, err := crypto.NewCTRDecryptReaderAt(grCD, ctrKey, ctrIV, cdOffset)
-		if err != nil {
-			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-			return
-		}
-		cdData, err = io.ReadAll(decCD)
-		if err != nil {
-			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-			return
-		}
-		// 取 CD 部分（后面可能还有 EOCD，忽略）
-		if int64(len(cdData)) > cdSize {
-			cdData = cdData[:cdSize]
-		}
-	}
-
-	// 遍历 Central Directory 查找目标文件
-	var fileOffset int64
-	var compSize, uncompSize uint64
-	var compMethod uint16
-	var modTime, modDate uint16
-	found := false
-
-	cdReader := bytes.NewReader(cdData)
-	for i := 0; i < cdEntryCount; i++ {
-		var sig uint32
-		if err := binary.Read(cdReader, binary.LittleEndian, &sig); err != nil {
-			break
-		}
-		if sig != 0x02014b50 {
-			break
-		}
-
-		// Skip version(2) + version(2) + flags(2) = 6 bytes
-		cdReader.Seek(6, io.SeekCurrent)
-
-		// Read compression method, mod time, mod date
-		binary.Read(cdReader, binary.LittleEndian, &compMethod)
-		binary.Read(cdReader, binary.LittleEndian, &modTime)
-		binary.Read(cdReader, binary.LittleEndian, &modDate)
-
-		// Skip crc32(4)
-		cdReader.Seek(4, io.SeekCurrent)
-
-		// Read sizes (32-bit, may be 0xFFFFFFFF for ZIP64)
-		var rawComp, rawUncomp uint32
-		binary.Read(cdReader, binary.LittleEndian, &rawComp)
-		binary.Read(cdReader, binary.LittleEndian, &rawUncomp)
-
-		// Read variable field lengths
-		var fnameLen, extraLen, commentLen uint16
-		binary.Read(cdReader, binary.LittleEndian, &fnameLen)
-		binary.Read(cdReader, binary.LittleEndian, &extraLen)
-		binary.Read(cdReader, binary.LittleEndian, &commentLen)
-
-		// Skip disk_start(2) + internal_attrs(2) + external_attrs(4) = 8
-		cdReader.Seek(8, io.SeekCurrent)
-
-		// Read local header offset (32-bit, may be 0xFFFFFFFF for ZIP64)
-		var rawLocalOff uint32
-		binary.Read(cdReader, binary.LittleEndian, &rawLocalOff)
-
-		// Read filename
-		fname := make([]byte, fnameLen)
-		if _, err := io.ReadFull(cdReader, fname); err != nil {
-			break
-		}
-
-		// 默认使用 32-bit 值；ZIP64 extra field 会覆盖哨兵值
-		compSize = uint64(rawComp)
-		uncompSize = uint64(rawUncomp)
-		fileOffset = int64(rawLocalOff)
-
-		if rawComp == 0xFFFFFFFF || rawUncomp == 0xFFFFFFFF || rawLocalOff == 0xFFFFFFFF {
-			// 需要从 ZIP64 extra field 读取真实的 64-bit 值
-			if extraLen > 0 {
-				extraData := make([]byte, extraLen)
-				if _, err := io.ReadFull(cdReader, extraData); err != nil {
-					break
+		if off < a.start || off-a.start >= int64(len(a.block)) {
+			size := min(a.size-off, int64(128<<10))
+			if a.budget >= 0 {
+				if size > a.budget {
+					return n, zip.ErrFormat
 				}
-				for pos := 0; pos+4 <= len(extraData); {
-					tag := binary.LittleEndian.Uint16(extraData[pos:])
-					size := int(binary.LittleEndian.Uint16(extraData[pos+2:]))
-					pos += 4
-					if tag == 0x0001 && pos+size <= len(extraData) {
-						data := extraData[pos : pos+size]
-						idx := 0
-						if rawUncomp == 0xFFFFFFFF && idx+8 <= len(data) {
-							uncompSize = binary.LittleEndian.Uint64(data[idx:])
-							idx += 8
-						}
-						if rawComp == 0xFFFFFFFF && idx+8 <= len(data) {
-							compSize = binary.LittleEndian.Uint64(data[idx:])
-							idx += 8
-						}
-						if rawLocalOff == 0xFFFFFFFF && idx+8 <= len(data) {
-							fileOffset = int64(binary.LittleEndian.Uint64(data[idx:]))
-						}
-						break
-					}
-					pos += size
-				}
+				a.budget -= size
 			}
-			cdReader.Seek(int64(commentLen), io.SeekCurrent)
-		} else {
-			cdReader.Seek(int64(extraLen)+int64(commentLen), io.SeekCurrent)
+			if int64(cap(a.block)) < size {
+				a.block = make([]byte, size)
+			}
+			buf := a.block[:size]
+			if err := a.read(off, buf); err != nil {
+				a.block = nil
+				return n, err
+			}
+			a.start, a.block = off, buf
 		}
+		got := copy(p, a.block[off-a.start:])
+		off += int64(got)
+		p = p[got:]
+		n += got
+	}
+	return n, nil
+}
 
-		if string(fname) == objectPath {
-			found = true
-			break
+// Keep the final block until EOF, size and CRC have been verified. A corrupt
+// stream must never satisfy Content-Length, even after headers went out.
+func streamZIPEntry(w io.Writer, r io.Reader, size int64, checksum uint32) (int64, error) {
+	buf := make([]byte, 64<<10)
+	h := crc32.NewIEEE()
+	var sent int64
+	for {
+		n, err := io.ReadFull(r, buf[:min(int64(len(buf)), size-sent)])
+		if err != nil {
+			return sent, err
 		}
-	}
-
-	if !found {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrNoSuchKey), r.URL)
-		return
-	}
-
-	// 阶段2：Range 请求目标文件的数据段
-	if fileOffset < 0 || fileOffset > archiveSize-30 || compSize > uint64(archiveSize-fileOffset) || int64(uncompSize) < 0 {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidRequest), r.URL)
-		return
-	}
-	dataEnd := fileOffset + int64(compSize) + 30 + 2*65535
-	if dataEnd > archiveSize {
-		dataEnd = archiveSize
-	}
-	rsFile := &HTTPRangeSpec{Start: fileOffset, End: dataEnd - 1}
-	grFile, err := objectAPI.GetObjectNInfo(ctx, bucket, zipPath, rsFile, nil, opts)
-	if err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
-	}
-	defer grFile.Close()
-
-	decFile, err := crypto.NewCTRDecryptReaderAt(grFile, ctrKey, ctrIV, fileOffset)
-	if err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
-	}
-	// 流式读取 local file header（30 字节固定头）
-	var headerBuf [30]byte
-	if _, err := io.ReadFull(decFile, headerBuf[:]); err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, errors.New("invalid ZIP: truncated local header")), r.URL)
-		return
-	}
-	localFnameLen := int(binary.LittleEndian.Uint16(headerBuf[26:28]))
-	localExtraLen := int(binary.LittleEndian.Uint16(headerBuf[28:30]))
-
-	// 跳过 fname + extra 字段到达压缩数据起始位置
-	headerSkip := int64(localFnameLen + localExtraLen)
-	if headerSkip > 0 {
-		if _, err := io.CopyN(io.Discard, decFile, headerSkip); err != nil {
-			writeErrorResponse(ctx, w, toAPIError(ctx, errors.New("invalid ZIP: truncated header fields")), r.URL)
-			return
+		h.Write(buf[:n])
+		last := sent+int64(n) == size
+		if last {
+			var extra [1]byte
+			k, e := r.Read(extra[:])
+			if k != 0 || e != io.EOF || h.Sum32() != checksum {
+				return sent, zip.ErrChecksum
+			}
 		}
-	}
-
-	// 限制只读取 compSize 字节压缩数据，流式解压输出
-	limitedReader := io.LimitReader(decFile, int64(compSize))
-
-	// 转换 MS-DOS 日期时间
-	dosTime := time.Date(
-		int((modDate>>9)&0x7F)+1980,
-		time.Month((modDate>>5)&0x0F),
-		int(modDate&0x1F),
-		int((modTime>>11)&0x1F),
-		int((modTime>>5)&0x3F),
-		int((modTime&0x1F)*2),
-		0, time.UTC,
-	)
-
-	fileObjInfo := ObjectInfo{
-		Bucket:      bucket,
-		Name:        objectPath,
-		Size:        int64(uncompSize),
-		ModTime:     dosTime,
-		ContentType: mime.TypeByExtension(filepath.Ext(objectPath)),
-	}
-
-	if err = setObjectHeaders(ctx, w, fileObjInfo, nil, ObjectOptions{}); err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
-	}
-	w.Header().Del(xhttp.AcceptRanges)
-
-	switch compMethod {
-	case 0: // stored
-		_, err = xioutil.Copy(w, limitedReader)
-	case 8: // deflate
-		flateReader := flate.NewReader(limitedReader)
-		defer flateReader.Close()
-		_, err = xioutil.Copy(w, io.LimitReader(flateReader, int64(uncompSize)))
-	default:
-		err = fmt.Errorf("unsupported ZIP compression method: %d", compMethod)
-	}
-
-	if err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
+		k, err := w.Write(buf[:n])
+		sent += int64(k)
+		if err != nil {
+			return sent, err
+		}
+		if n != k {
+			return sent, io.ErrShortWrite
+		}
+		if last {
+			return sent, nil
+		}
 	}
 }
 
-// findEOCDSignature 从数据末尾反向扫描 EOCD 签名，返回签名在数据中的偏移
-func findEOCDSignature(data []byte) int {
-	for i := len(data) - 22; i >= 0; i-- {
-		if data[i] == 0x50 && data[i+1] == 0x4b && data[i+2] == 0x05 && data[i+3] == 0x06 {
-			return i
+func (api objectAPIHandlers) handleDecryptedZIPExtraction(ctx context.Context, objectAPI ObjectLayer, bucket, zipPath, objectPath string, archiveSize int64, w http.ResponseWriter, r *http.Request, opts ObjectOptions, ctrKey, ctrIV []byte) {
+	fail := func(err error) {
+		w.Header().Del("Content-Length")
+		if errors.Is(err, zip.ErrFormat) || errors.Is(err, zip.ErrChecksum) || errors.Is(err, zip.ErrAlgorithm) || errors.Is(err, io.ErrUnexpectedEOF) {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidRequest), r.URL)
+			return
 		}
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 	}
-	return -1
+	a := &ctrArchiveReader{size: archiveSize, budget: 32 << 20, read: func(off int64, p []byte) error {
+		rs := &HTTPRangeSpec{Start: off, End: off + int64(len(p)) - 1}
+		gr, err := objectAPI.GetObjectNInfo(ctx, bucket, zipPath, rs, nil, opts)
+		if err != nil {
+			return err
+		}
+		defer gr.Close()
+		dr, err := crypto.NewCTRDecryptReaderAt(gr, ctrKey, ctrIV, off)
+		if err != nil {
+			return err
+		}
+		_, err = io.ReadFull(dr, p)
+		return err
+	}}
+	z, err := zip.NewReader(a, archiveSize)
+	if err != nil {
+		fail(err)
+		return
+	}
+	a.budget = -1
+	for _, file := range z.File {
+		if file.Name != objectPath || file.FileInfo().IsDir() {
+			continue
+		}
+		size := int64(file.UncompressedSize64)
+		if size < 0 {
+			fail(zip.ErrFormat)
+			return
+		}
+		rc, err := file.Open()
+		if err != nil {
+			fail(err)
+			return
+		}
+		defer rc.Close()
+		oi := ObjectInfo{Bucket: bucket, Name: objectPath, Size: size, ModTime: file.Modified, ContentType: mime.TypeByExtension(filepath.Ext(objectPath))}
+		if err = setObjectHeaders(ctx, w, oi, nil, ObjectOptions{}); err != nil {
+			fail(err)
+			return
+		}
+		w.Header().Del(xhttp.AcceptRanges)
+		if n, e := streamZIPEntry(w, rc, size, file.CRC32); e != nil {
+			if n == 0 {
+				fail(e)
+			} else {
+				internalLogIf(ctx, e)
+			}
+		}
+		return
+	}
+	writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrNoSuchKey), r.URL)
 }
 
 // handleDecryptedTarExtraction 处理解密后的 TAR 文件提取
@@ -4115,23 +3932,30 @@ func (api objectAPIHandlers) handleDecryptedTarExtraction(ctx context.Context, o
 
 				decryptor := crypto.NewParallelDecryptorFromEnv(ctrKey, ctrIV)
 
-				err := decryptor.Decrypt(
+				writer := xioutil.WriteOnClose(w)
+				err := decryptor.DecryptContext(
 					ctx,
-					func(off int64, sz int64) (io.ReadCloser, error) {
+					func(ctx context.Context, off int64, sz int64) (io.ReadCloser, error) {
 						rs := &HTTPRangeSpec{
 							Start: dataOffset + off,
 							End:   dataOffset + off + sz - 1,
 						}
 						return objectAPI.GetObjectNInfo(ctx, bucket, zipPath, rs, nil, opts)
 					},
-					w,
+					writer,
 					size,
 					dataOffset, // baseOffset: 密文数据在文件中的起始偏移量(用于CTR计数器)
 				)
 				if err != nil {
+					if writer.HasWritten() {
+						internalLogIf(ctx, err)
+						return
+					}
+					w.Header().Del("Content-Length")
 					writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 					return
 				}
+				internalLogIf(ctx, writer.Close())
 			}
 			return
 		}

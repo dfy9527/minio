@@ -26,6 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$ARCH" == amd64 ]]; then
+            go test -race -mod=readonly ./internal/crypto -run '^TestDecrypt' -count=1
             go test -mod=readonly ./cmd ./internal/crypto -run '^Test(DirUsage.*|Plus.*|Decrypt.*|AdaptiveSelection|ParallelDecryptorDisabled|Setters)$' -count=1
           fi
           version="${GITHUB_SHA:0:12}"
@@ -56,6 +57,10 @@ jobs:
           docker run -d --name plus --platform "linux/$ARCH" -p 127.0.0.1:9000:9000 minio-plus:latest server /data --dir-usage-init
           trap 'docker logs plus; docker rm -fv plus' EXIT
           curl -fsS --retry 30 --retry-delay 2 --retry-all-errors --max-time 5 http://127.0.0.1:9000/minio/health/ready
+      - name: Check multi-node usage and recovery
+        if: matrix.arch == 'amd64'
+        timeout-minutes: 10
+        run: python3 buildscripts/minio-plus-cluster.py
       - uses: actions/upload-artifact@v4
         with:
           name: image-${{ matrix.arch }}

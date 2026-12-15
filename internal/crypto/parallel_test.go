@@ -20,8 +20,11 @@ package crypto
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"errors"
 	"io"
 	"testing"
+	"time"
 )
 
 // mockEncryptedData 模拟加密数据的源
@@ -352,5 +355,55 @@ func BenchmarkDecryptPipeline(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		var dst bytes.Buffer
 		p.Decrypt(context.Background(), mockData.ReadAt, &dst, 50*1024*1024, 0)
+	}
+}
+
+type failingDecryptWriter struct{}
+
+func (failingDecryptWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestDecryptWindows(t *testing.T) {
+	key, iv := make([]byte, 16), make([]byte, 16)
+	for _, size := range []int{501, 524289, 11 << 20} {
+		plain := make([]byte, size)
+		for i := range plain {
+			plain[i] = byte(i*17 + i/65536)
+		}
+		enc := newMockEncryptedData(int64(size))
+		stream, err := NewCTRStreamAt(key, iv, 513)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream.XORKeyStream(enc.data, plain)
+		p := NewParallelDecryptor(key, iv)
+		p.SetWorkers(4)
+		var out bytes.Buffer
+		delayed := func(off, n int64) (io.ReadCloser, error) {
+			if off == 0 {
+				time.Sleep(time.Millisecond * 15)
+			}
+			return enc.ReadAt(off, n)
+		}
+		if err = p.Decrypt(t.Context(), delayed, &out, int64(size), 513); err != nil || sha256.Sum256(out.Bytes()) != sha256.Sum256(plain) {
+			t.Fatalf("size %d: wrong plaintext: %v", size, err)
+		}
+		if err = p.Decrypt(t.Context(), enc.ReadAt, failingDecryptWriter{}, int64(size), 513); !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		err = p.DecryptContext(ctx, func(c context.Context, off, n int64) (io.ReadCloser, error) {
+			if off == 0 {
+				return nil, io.ErrUnexpectedEOF
+			}
+			<-c.Done()
+			return nil, c.Err()
+		}, io.Discard, int64(size), 513)
+		cancel()
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatal(err)
+		}
+		if err = p.Decrypt(ctx, enc.ReadAt, io.Discard, int64(size), 513); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
 	}
 }

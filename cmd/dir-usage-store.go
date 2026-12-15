@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+
 	"strings"
 	"time"
 
@@ -32,11 +35,13 @@ type usageTxn struct {
 	loaded   map[string]usagePart
 	changed  map[string]bool
 	readOnly bool
+	bucket   string
+	spill    *usageSpill
 }
 
 func (s *usageSystem) open(ctx context.Context, bucket string) (*usageTxn, error) {
-	t := &usageTxn{sys: s, ctx: ctx, base: bucketMetaPrefix + "/" + bucket + "/.dir-usage-v1/", loaded: map[string]usagePart{}, changed: map[string]bool{}}
-	data, err := readConfig(ctx, s.api, t.base+"manifest")
+	t := &usageTxn{bucket: bucket, sys: s, ctx: ctx, base: bucketMetaPrefix + "/" + bucket + "/.dir-usage-v1/", loaded: map[string]usagePart{}, changed: map[string]bool{}}
+	data, _, err := readConfigWithMetadata(ctx, s.api, t.base+"manifest", ObjectOptions{NoLock: true})
 	if errors.Is(err, errConfigNotFound) {
 		t.manifest.Parts = map[string]string{}
 		return t, nil
@@ -70,7 +75,7 @@ func (t *usageTxn) part(id string) (usagePart, error) {
 				return cached, nil
 			}
 		}
-		data, err := readConfig(t.ctx, t.sys.api, t.base+path)
+		data, _, err := readConfigWithMetadata(t.ctx, t.sys.api, t.base+path, ObjectOptions{NoLock: true})
 		if err != nil {
 			return nil, err
 		}
@@ -147,17 +152,32 @@ func (t *usageTxn) publish() error {
 	var obsolete []string
 	var writes errgroup.Group
 	writes.SetLimit(8)
+	// The writer lock serializes staging. Do not hold the reader barrier
+	// while fetching object metadata, writing shards or retiring old files.
+	if t.spill != nil {
+		writes.SetLimit(2)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			t.sys.cleaned.Delete(t.bucket)
+		}
+	}()
 	for id := range t.changed {
 		if path := t.manifest.Parts[id]; path != "" {
 			obsolete = append(obsolete, path)
 		}
-		if len(t.loaded[id]) == 0 {
+		if len(t.loaded[id]) == 0 && !t.spill.has(id) {
 			delete(t.manifest.Parts, id)
 			continue
 		}
 		path := id + "-" + gen
 		writes.Go(func() error {
-			data, err := json.Marshal(t.loaded[id])
+			part, err := t.spill.reduce(id, t.loaded[id])
+			if err != nil {
+				return err
+			}
+			data, err := json.Marshal(part)
 			if err != nil {
 				return err
 			}
@@ -174,11 +194,24 @@ func (t *usageTxn) publish() error {
 	if err != nil {
 		return err
 	}
-	if err = saveConfig(t.ctx, t.sys.api, t.base+"manifest", data); err != nil {
+	c, unlock, err := t.sys.lock(t.ctx, "view/"+t.bucket, false)
+	if err != nil {
 		return err
 	}
+	err = saveConfig(c, t.sys.api, t.base+"manifest", data)
+	unlock()
+	if err != nil {
+		return err
+	}
+	committed = true
 	for _, path := range obsolete {
-		writes.Go(func() error { scannerLogIf(t.ctx, deleteConfig(t.ctx, t.sys.api, t.base+path)); return nil })
+		writes.Go(func() error {
+			if e := deleteConfig(t.ctx, t.sys.api, t.base+path); e != nil && !errors.Is(e, errConfigNotFound) {
+				t.sys.cleaned.Delete(t.bucket)
+				scannerLogIf(t.ctx, e)
+			}
+			return nil
+		})
 	}
 	return writes.Wait()
 }
@@ -208,6 +241,7 @@ func (s *usageSystem) refresh(ctx context.Context, bucket string, records []usag
 	if t.manifest.Generation == "" {
 		return nil
 	} // No baseline for historical buckets.
+	t.sweep()
 	keys := map[string]bool{}
 	for _, r := range records {
 		for _, k := range r.Keys {
@@ -235,6 +269,7 @@ func (s *usageSystem) refresh(ctx context.Context, bucket string, records []usag
 	type result struct {
 		key   string
 		value usageValue
+		err   error
 	}
 	values := make([]result, 0, len(keys))
 	for k := range keys {
@@ -254,9 +289,7 @@ func (s *usageSystem) refresh(ctx context.Context, bucket string, records []usag
 			} else if isErrObjectNotFound(e) {
 				e = nil
 			}
-			if e != nil {
-				return e
-			}
+			values[i].err = e
 			values[i].value = v
 			return nil
 		})
@@ -264,12 +297,20 @@ func (s *usageSystem) refresh(ctx context.Context, bucket string, records []usag
 	if err := reads.Wait(); err != nil {
 		return err
 	}
+	var failed error
 	for _, item := range values {
+		if item.err != nil {
+			failed = item.err
+			continue
+		}
 		if e := t.set(item.key, item.value); e != nil {
 			return e
 		}
 	}
-	return t.publish()
+	if err := t.publish(); err != nil {
+		return err
+	}
+	return failed
 }
 
 func (s *usageSystem) exclusive(ctx context.Context, bucket string) (context.Context, func(), error) {
@@ -299,18 +340,43 @@ func (s *usageSystem) baseline(ctx context.Context, bucket string, empty bool) e
 	}
 	// Start with an empty view. Keep the old paths solely for cleanup
 	// after the replacement manifest has been published successfully.
+	t.sweep()
 	old := t.manifest.Parts
 	t.manifest = usageManifest{Parts: make(map[string]string)}
 	if !empty {
+		defer func() {
+			if t.spill != nil {
+				t.spill.close()
+			}
+		}()
+		bytes := 0
 		err = s.walk(ctx, bucket, "", func(o ObjectInfo) error {
 			v, e := visibleUsage(o)
 			if e != nil {
 				return e
 			}
-			return t.set(o.Name, v)
+			if e = t.set(o.Name, v); e != nil {
+				return e
+			}
+			bytes += len(o.Name) + 96
+			for i := range o.Name {
+				if o.Name[i] == '/' {
+					bytes += i + 96
+				}
+			}
+			if bytes >= 8<<20 {
+				bytes = 0
+				return t.flush()
+			}
+			return nil
 		})
 		if err != nil {
 			return err
+		}
+	}
+	if t.spill != nil {
+		if e := t.flush(); e != nil {
+			return e
 		}
 	}
 	for id, path := range old {
@@ -320,10 +386,31 @@ func (s *usageSystem) baseline(ctx context.Context, bucket string, empty bool) e
 	return t.publish()
 }
 
-// Nodes whose boot times precede the same successful completion share a run.
+const usageInitMarker = "dir-usage/v1/initialized"
+
+// Concurrent starters observe the same marker before competing for the lock.
+// An explicit ID also deduplicates non-overlapping rolling restarts.
+func (s *usageSystem) initMarker(ctx context.Context) (string, error) {
+	data, err := readConfig(ctx, s.api, usageInitMarker)
+	if errors.Is(err, errConfigNotFound) {
+		return "", nil
+	}
+	return string(data), err
+}
+
 func (s *usageSystem) initializeAll(ctx context.Context) {
+	var observed string
+	var sampled bool
+	id := os.Getenv("MINIO_DIR_USAGE_INIT_ID")
 	for ctx.Err() == nil {
-		err := s.rebuild(ctx, globalBootTime)
+		var err error
+		if !sampled {
+			observed, err = s.initMarker(ctx)
+			sampled = err == nil
+		}
+		if err == nil {
+			err = s.rebuild(ctx, observed, id)
+		}
 		if err == nil {
 			return
 		}
@@ -336,21 +423,18 @@ func (s *usageSystem) initializeAll(ctx context.Context) {
 	}
 }
 
-func (s *usageSystem) rebuild(ctx context.Context, boot time.Time) error {
+func (s *usageSystem) rebuild(ctx context.Context, observed, id string) error {
 	ctx, release, err := s.lock(ctx, "initialize", false)
 	if err != nil {
 		return err
 	}
 	defer release()
-	const marker = "dir-usage/v1/initialized"
-	data, err := readConfig(ctx, s.api, marker)
-	if err == nil {
-		var completed time.Time
-		if json.Unmarshal(data, &completed) == nil && !completed.Before(boot) {
-			return nil
-		}
-	} else if !errors.Is(err, errConfigNotFound) {
+	current, err := s.initMarker(ctx)
+	if err != nil {
 		return err
+	}
+	if current != observed || (id != "" && current == "id:"+id) {
+		return nil
 	}
 	buckets, err := s.api.ListBuckets(ctx, BucketOptions{})
 	if err != nil {
@@ -361,9 +445,108 @@ func (s *usageSystem) rebuild(ctx context.Context, boot time.Time) error {
 			return err
 		}
 	}
-	data, err = json.Marshal(UTCNow())
-	if err != nil {
-		return err
+	marker := "run:" + mustGetUUID()
+	if id != "" {
+		marker = "id:" + id
 	}
-	return saveConfig(ctx, s.api, marker, data)
+	return saveConfig(ctx, s.api, usageInitMarker, []byte(marker))
+}
+
+// Reduce sorted Walk contributions in bounded runs. There is exactly one
+// visible object per key. Directory contributions are additive across runs.
+// Temporary state is local to the rebuilding node and never published.
+type usageSpan struct{ off, n int64 }
+type usageSpill struct {
+	file  *os.File
+	spans map[string][]usageSpan
+	pos   int64
+}
+
+func (t *usageTxn) flush() error {
+	if t.spill == nil {
+		f, err := os.CreateTemp("", "minio-dir-usage-*")
+		if err != nil {
+			return err
+		}
+		t.spill = &usageSpill{file: f, spans: make(map[string][]usageSpan)}
+	}
+	sp := t.spill
+	for id, part := range t.loaded {
+		data, err := json.Marshal(part)
+		if err != nil {
+			return err
+		}
+		n, err := sp.file.Write(data)
+		if err != nil {
+			return err
+		}
+		sp.spans[id] = append(sp.spans[id], usageSpan{sp.pos, int64(n)})
+		sp.pos += int64(n)
+	}
+	clear(t.loaded)
+	return nil
+}
+func (sp *usageSpill) close() {
+	sp.file.Close()
+	os.Remove(sp.file.Name())
+}
+func (sp *usageSpill) has(id string) bool { return sp != nil && len(sp.spans[id]) != 0 }
+func (sp *usageSpill) reduce(id string, current usagePart) (usagePart, error) {
+	if !sp.has(id) {
+		return current, nil
+	}
+	part := usagePart{}
+	for _, span := range sp.spans[id] {
+		var run usagePart
+		if err := json.NewDecoder(io.NewSectionReader(sp.file, span.off, span.n)).Decode(&run); err != nil {
+			return nil, err
+		}
+		for key, v := range run {
+			if id[0] == 'd' {
+				prev := part[key]
+				v.Bytes += prev.Bytes
+				v.Count += prev.Count
+			}
+			part[key] = v
+		}
+	}
+	return part, nil
+}
+
+// Called with the bucket writer lock held. Collect only generated shards,
+// never WAL or user objects. Retry after failed publication or restart.
+func (t *usageTxn) sweep() {
+	if _, ok := t.sys.cleaned.Load(t.bucket); ok {
+		return
+	}
+	live := make(map[string]bool, len(t.manifest.Parts))
+	for _, p := range t.manifest.Parts {
+		live[p] = true
+	}
+	var stale []string
+	err := t.sys.walk(t.ctx, minioMetaBucket, t.base, func(o ObjectInfo) error {
+		p := strings.TrimPrefix(o.Name, t.base)
+		if !live[p] && len(p) == 42 && (strings.HasPrefix(p, "f-") || strings.HasPrefix(p, "d-")) && p[5] == '-' && !strings.Contains(p, "/") {
+			stale = append(stale, o.Name)
+		}
+		return nil
+	})
+	if err != nil {
+		scannerLogIf(t.ctx, err)
+		return
+	}
+	if len(stale) > 0 {
+		_, unlock, e := t.sys.lock(t.ctx, "view/"+t.bucket, false)
+		if e != nil {
+			return
+		}
+		unlock()
+	}
+	for _, path := range stale {
+		if e := deleteConfig(t.ctx, t.sys.api, path); e != nil && !errors.Is(e, errConfigNotFound) {
+			scannerLogIf(t.ctx, e)
+			return
+		}
+	}
+	t.sys.cleaned.Store(t.bucket, true)
 }
