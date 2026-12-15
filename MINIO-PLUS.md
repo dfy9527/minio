@@ -59,4 +59,4 @@ Content-Type: application/json
 - 加密 ZIP 读取使用 Go 标准库检查文件头和数据，额外验证长度与 CRC32。解析目录及定位归档尾部时允许累计读取 32 MiB，超过限制会拒绝提取。CRC32 不能提供密码学认证。响应中途发现损坏时不会补齐 Content-Length，调用方应将短读视为失败。
 - 加密 TAR 并行解密按偏移输出，单请求中等文件最多 8 个缓冲块，大文件最多 4 个。请求持有归档读锁，同名覆盖需等待。
 - 用 `go test ./cmd -run '^$' -bench '^BenchmarkDirUsageMillion$' -benchtime=1x` 测试百万条模拟索引的分批归并。该基准不包含真实对象扫描与集群写入。
-- 使用 `python3 buildscripts/minio-plus-cluster.py` 在 Docker 中启动四个临时节点，验证并发写入、单节点停止及重新加入。依赖支持 AWS SigV4 的 curl。默认测试 minio-plus:latest，可通过 PLUS_IMAGE 指定其他标签。
+- 使用 `go test -mod=readonly -tags=integration -v -count=1 -timeout=9m ./buildscripts/minio-plus` 在 Docker 中启动四个临时节点，验证并发写入、单节点停止及重新加入。测试使用 Go 标准库和 MinIO Go SDK 签名，通过 Docker CLI 管理临时容器。默认测试 minio-plus:latest，可通过 PLUS_IMAGE 指定其他标签。
