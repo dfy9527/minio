@@ -60,6 +60,7 @@ import (
 
 // ServerFlags - server command specific flags
 var ServerFlags = []cli.Flag{
+	cli.BoolFlag{Name: "dir-usage-init", Usage: "rebuild all directory usage snapshots (pauses writes per bucket)"},
 	cli.StringFlag{
 		Name:   "config",
 		Usage:  "specify server configuration via YAML configuration",
@@ -939,6 +940,7 @@ func serverMain(ctx *cli.Context) {
 	}
 
 	var newObject ObjectLayer
+	enableUsage.Store(true)
 	bootstrapTrace("newObjectLayer", func() {
 		var err error
 		newObject, err = newObjectLayer(GlobalContext, globalEndpoints)
@@ -1047,6 +1049,12 @@ func serverMain(ctx *cli.Context) {
 			defer t.Stop()
 		}
 
+		if usage := activeUsage.Load(); usage != nil {
+			go usage.run(GlobalContext)
+			if ctx.Bool("dir-usage-init") {
+				go usage.initializeAll(GlobalContext)
+			}
+		}
 		// Initialize data scanner.
 		bootstrapTrace("initDataScanner", func() {
 			if v := env.Get("_MINIO_SCANNER", config.EnableOn); v == config.EnableOn {

@@ -192,6 +192,11 @@ func newErasureServerPools(ctx context.Context, endpointServerPools EndpointServ
 		globalLeaderLock = newSharedLock(GlobalContext, z, "leader.lock")
 	})
 
+	if enableUsage.Load() {
+		usage := newUsageSystem(z)
+		go usage.writeLoop(GlobalContext)
+		activeUsage.Store(usage)
+	}
 	// Start self healing after the object initialization
 	// so various tasks will be useful
 	bootstrapTrace("initAutoHeal", func() {
@@ -871,6 +876,15 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 		}
 	}
 
+	usage := activeUsage.Load()
+	if usage != nil && !isMinioMetaBucketName(bucket) && !opts.ForceCreate {
+		locked, release, err := usage.exclusive(ctx, bucket)
+		if err != nil {
+			return err
+		}
+		defer release()
+		ctx = locked
+	}
 	if err := z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
 		if _, ok := err.(BucketExists); !ok {
 			// Delete created buckets, ignoring errors.
@@ -899,6 +913,9 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 	}
 
 	globalBucketMetadataSys.Set(bucket, meta)
+	if usage != nil && !isMinioMetaBucketName(bucket) && !opts.ForceCreate {
+		return usage.baseline(ctx, bucket, true)
+	}
 
 	// Success.
 	return nil
@@ -2105,6 +2122,15 @@ func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, op
 		opts.Force = true
 	}
 
+	// MakeBucket rollback already holds the usage locks.
+	if usage := activeUsage.Load(); usage != nil && !(opts.NoLock && opts.NoRecreate) {
+		locked, release, e := usage.exclusive(ctx, bucket)
+		if e != nil {
+			return e
+		}
+		defer release()
+		ctx = locked
+	}
 	err := z.s3Peer.DeleteBucket(ctx, bucket, opts)
 	if err == nil || isErrBucketNotFound(err) {
 		// If site replication is configured, hold on to deleted bucket state until sites sync

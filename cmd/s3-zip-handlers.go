@@ -40,6 +40,9 @@ const (
 	archiveType            = "zip"
 	archiveTypeEnc         = "zip-enc"
 	archiveExt             = "." + archiveType // ".zip"
+	archiveExtTar          = ".tar"
+	archiveExtTarGz        = ".tar.gz"
+	archiveExtTgz          = ".tgz"
 	archiveSeparator       = "/"
 	archivePattern         = archiveExt + archiveSeparator                // ".zip/"
 	archiveTypeMetadataKey = ReservedMetadataPrefixLower + "archive-type" // "x-minio-internal-archive-type"
@@ -49,16 +52,57 @@ const (
 	xMinIOExtract = "x-minio-extract"
 )
 
+// isExtractEnabled checks if extraction is enabled via either header or URL parameter
+func isExtractEnabled(r *http.Request) bool {
+	// Check header first
+	if r.Header.Get(xMinIOExtract) == "true" {
+		return true
+	}
+	// Fall back to URL parameter
+	if r.URL.Query().Get("extract") == "true" {
+		return true
+	}
+	return false
+}
+
+// archivePatternsList lists all supported archive patterns for x-minio-extract.
+// Order matters: longer patterns first to avoid partial matches (e.g., ".tar/" should not match ".tar.gz/").
+var archivePatternsList = []string{
+	archiveExtTarGz + archiveSeparator, // ".tar.gz/"
+	archiveExtTar + archiveSeparator,   // ".tar/"
+	archiveExtTgz + archiveSeparator,   // ".tgz/"
+	archivePattern,                     // ".zip/"
+}
+
+// matchesArchivePattern returns the matched pattern (including the trailing "/")
+// and true if the object path contains any known archive pattern.
+func matchesArchivePattern(object string) (pattern string, matched bool) {
+	for _, p := range archivePatternsList {
+		if strings.Contains(object, p) {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+// splitArchiveExtensionPath splits the S3 path into the archive file path and the inner object path
+// using the matched archive pattern.
+//
+//	e.g. /path/to/archive.tar.gz/backup/file.txt, ".tar.gz/" => /path/to/archive.tar.gz, backup/file.txt
+func splitArchiveExtensionPath(input, pattern string) (archivePath, innerObject string, err error) {
+	idx := strings.Index(input, pattern)
+	if idx < 0 {
+		return "", "", errors.New("unable to parse archive path")
+	}
+	// pattern includes the trailing "/", so we trim it to get the archive file path
+	return input[:idx+len(pattern)-1], input[idx+len(pattern):], nil
+}
+
 // splitZipExtensionPath splits the S3 path to the zip file and the path inside the zip:
 //
 //	e.g  /path/to/archive.zip/backup-2021/myimage.png => /path/to/archive.zip, backup/myimage.png
 func splitZipExtensionPath(input string) (zipPath, object string, err error) {
-	idx := strings.Index(input, archivePattern)
-	if idx < 0 {
-		// Should never happen
-		return "", "", errors.New("unable to parse zip path")
-	}
-	return input[:idx+len(archivePattern)-1], input[idx+len(archivePattern):], nil
+	return splitArchiveExtensionPath(input, archivePattern)
 }
 
 // getObjectInArchiveFileHandler - GET Object in the archive file

@@ -1,0 +1,8 @@
+FROM debian:bookworm-slim
+COPY --from=alpine:3.22 /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --chmod=755 minio /usr/bin/minio
+COPY --chmod=755 docker-entrypoint.sh /usr/bin/docker-entrypoint.sh
+EXPOSE 9000
+VOLUME ["/data"]
+ENTRYPOINT ["/usr/bin/docker-entrypoint.sh"]
+CMD ["minio"]

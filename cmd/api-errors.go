@@ -450,6 +450,8 @@ const (
 	ErrAdminNoSecretKey
 
 	ErrIAMNotInitialized
+	ErrCTRKeyNotFound
+	ErrCTRIVNotFound
 
 	apiErrCodeEnd // This is used only for the testing code
 )
@@ -1104,6 +1106,16 @@ var errorCodes = errorCodeMap{
 		Code:           "TransitionStorageClassNotFoundError",
 		Description:    "The transition storage class was not found",
 		HTTPStatusCode: http.StatusNotFound,
+	},
+	ErrCTRKeyNotFound: {
+		Code:           "XMinioCTRKeyNotFound",
+		Description:    "The SM4-CTR decryption key is not configured. Set MINIO_AES_CTR_SECRET_KEY environment variable (32 hex chars / 16 bytes).",
+		HTTPStatusCode: http.StatusInternalServerError,
+	},
+		ErrCTRIVNotFound: {
+	Code:           "XMinioCTRIVNotFound",
+		Description:    "The SM4-CTR decryption IV is not configured. Set MINIO_AES_CTR_SECRET_IV environment variable (32 hex chars / 16 bytes).",
+		HTTPStatusCode: http.StatusInternalServerError,
 	},
 
 	// Bucket notification related errors.

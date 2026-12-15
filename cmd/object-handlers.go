@@ -19,18 +19,23 @@ package cmd
 
 import (
 	"archive/tar"
+	"bytes"
+	"compress/flate"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -442,6 +447,10 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 				writeErrorResponse(ctx, w, toAPIError(ctx, proxy.Err), r.URL)
 				return
 			}
+			if isErrObjectNotFound(err) && (gr == nil || !gr.ObjInfo.DeleteMarker) && opts.VersionID == "" && strings.Contains(object, "/") && crypto.GetCTRSecretKey() != nil {
+				api.getDecryptedObjectHandler(ctx, objectAPI, bucket, object, w, r)
+				return
+			}
 			if gr != nil {
 				if !gr.ObjInfo.VersionPurgeStatus.Empty() {
 					// Shows the replication status of a permanent delete of a version
@@ -736,11 +745,18 @@ func (api objectAPIHandlers) GetObjectHandler(w http.ResponseWriter, r *http.Req
 		w.Header().Set(gzhttp.HeaderNoCompression, "true")
 	}
 
-	if r.Header.Get(xMinIOExtract) == "true" && strings.Contains(object, archivePattern) {
-		api.getObjectInArchiveFileHandler(ctx, objectAPI, bucket, object, w, r)
-	} else {
-		api.getObjectHandler(ctx, objectAPI, bucket, object, w, r)
+	if isExtractEnabled(r) {
+		if pattern, matched := matchesArchivePattern(object); matched {
+			if pattern != archivePattern {
+				api.getObjectInTarFileHandler(ctx, objectAPI, bucket, object, w, r)
+			} else {
+				api.getObjectInArchiveFileHandler(ctx, objectAPI, bucket, object, w, r)
+			}
+			return
+		}
 	}
+
+	api.getObjectHandler(ctx, objectAPI, bucket, object, w, r)
 }
 
 func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI ObjectLayer, bucket, object string, w http.ResponseWriter, r *http.Request) {
@@ -1027,11 +1043,17 @@ func (api objectAPIHandlers) HeadObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	if r.Header.Get(xMinIOExtract) == "true" && strings.Contains(object, archivePattern) {
-		api.headObjectInArchiveFileHandler(ctx, objectAPI, bucket, object, w, r)
-	} else {
-		api.headObjectHandler(ctx, objectAPI, bucket, object, w, r)
+	if isExtractEnabled(r) {
+		if pattern, matched := matchesArchivePattern(object); matched {
+			if pattern != archivePattern {
+				api.headObjectInTarFileHandler(ctx, objectAPI, bucket, object, w, r)
+			} else {
+				api.headObjectInArchiveFileHandler(ctx, objectAPI, bucket, object, w, r)
+			}
+			return
+		}
 	}
+	api.headObjectHandler(ctx, objectAPI, bucket, object, w, r)
 }
 
 // Extract metadata relevant for an CopyObject operation based on conditional
@@ -2115,7 +2137,7 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	if r.Header.Get(xMinIOExtract) == "true" && HasSuffix(object, archiveExt) {
+	if isExtractEnabled(r) && HasSuffix(object, archiveExt) {
 		opts := ObjectOptions{VersionID: objInfo.VersionID, MTime: objInfo.ModTime}
 		if _, err := updateObjectMetadataWithZipInfo(ctx, objectAPI, bucket, object, opts); err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -3582,4 +3604,573 @@ func (api objectAPIHandlers) PostRestoreObjectHandler(w http.ResponseWriter, r *
 			Host:       handlers.GetSourceIP(r),
 		})
 	}()
+}
+
+// getDecryptedObjectHandler 处理需要 SM4-CTR 解密的对象请求
+// 通过对象 metadata 中的 x-amz-meta-secret 字段判断加密前的文件类型（zip/tar）
+// 支持任意后缀文件的加密和任意后缀文件的包内文件访问
+func (api objectAPIHandlers) getDecryptedObjectHandler(ctx context.Context, objectAPI ObjectLayer, bucket, object string, w http.ResponseWriter, r *http.Request) {
+	// 1. 获取解密密钥
+	ctrKey := crypto.GetCTRSecretKey()
+	if ctrKey == nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrCTRKeyNotFound), r.URL)
+		return
+	}
+
+	// 2. 逐级回退查找加密对象（支持任意后缀的包内文件访问）
+	//    例: path/to/data.enc/inside/file.png
+	//    → path/to/data.enc/inside/file.png (NoSuchKey)
+	//    → path/to/data.enc/inside (NoSuchKey)
+	//    → path/to/data.enc (找到加密对象, objectPath=inside/file.png)
+	//    → 遇到非加密对象立即停止回退（避免误匹配）
+	opts, err := getOpts(ctx, r, bucket, object)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+
+	parts := strings.Split(object, "/")
+	var zipPath, objectPath, encType string
+	var archiveSize int64
+	var found bool
+
+	for i := len(parts) - 1; i > 0; i-- {
+		candidate := strings.Join(parts[:i], "/")
+		info, err := objectAPI.GetObjectInfo(ctx, bucket, candidate, opts)
+		if isErrObjectNotFound(err) {
+			continue
+		}
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		if code := checkRequestAuthType(ctx, r, policy.GetObjectAction, bucket, candidate); code != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+			return
+		}
+		opts.VersionID = info.VersionID
+		for k, v := range info.UserDefined {
+			if strings.EqualFold(k, "x-amz-meta-secret") {
+				encType = v
+				break
+			}
+		}
+		if encType != "" {
+			zipPath = candidate
+			archiveSize = info.Size
+			if i < len(parts) {
+				objectPath = strings.Join(parts[i:], "/")
+			}
+			found = true
+			break
+		}
+		break
+	}
+
+	if !found {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrNoSuchKey), r.URL)
+		return
+	}
+
+	if encType != "zip" && encType != "tar" {
+		writeErrorResponse(ctx, w, toAPIError(ctx, errors.New("unknown encrypted archive type: "+encType)), r.URL)
+		return
+	}
+
+	needsExtract := objectPath != ""
+
+	ctrIV := crypto.GetCTRSecretIV()
+	if ctrIV == nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrCTRIVNotFound), r.URL)
+		return
+	}
+
+	if needsExtract {
+		switch encType {
+		case "zip":
+			api.handleDecryptedZIPExtraction(ctx, objectAPI, bucket, zipPath, objectPath, archiveSize, w, r, opts, ctrKey, ctrIV)
+		case "tar":
+			api.handleDecryptedTarExtraction(ctx, objectAPI, bucket, zipPath, objectPath, archiveSize, w, r, opts, ctrKey, ctrIV)
+		}
+	} else {
+		// 不应该到达这里：入口分派只在 mayBeArchiveAccess 时调用此 handler，
+		// 此时 objectPath 总是非空。返回错误以防万一。
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrNoSuchKey), r.URL)
+	}
+}
+
+// handleDecryptedZIPExtraction 处理解密后的 ZIP 文件提取
+// 使用 SM4-CTR 随机访问特性 + HTTP Range 请求，只下载需要的片段
+func (api objectAPIHandlers) handleDecryptedZIPExtraction(ctx context.Context, objectAPI ObjectLayer, bucket, zipPath, objectPath string, archiveSize int64, w http.ResponseWriter, r *http.Request, opts ObjectOptions, ctrKey, ctrIV []byte) {
+	// 阶段1：获取并解密尾部数据，解析 EOCD → Central Directory
+	tailStart := int64(0)
+	if archiveSize > 65536 {
+		tailStart = archiveSize - 65536
+	}
+
+	rs := &HTTPRangeSpec{Start: tailStart, End: archiveSize - 1}
+	gr, err := objectAPI.GetObjectNInfo(ctx, bucket, zipPath, rs, nil, opts)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+	defer gr.Close()
+
+	decReader, err := crypto.NewCTRDecryptReaderAt(gr, ctrKey, ctrIV, tailStart)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+	tailData, err := io.ReadAll(decReader)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+
+	// 从尾部数据反向扫描 EOCD 签名 0x06054b50
+	eocdOffset := findEOCDSignature(tailData)
+	if eocdOffset < 0 {
+		writeErrorResponse(ctx, w, toAPIError(ctx, errors.New("invalid ZIP: EOCD not found")), r.URL)
+		return
+	}
+	eocdData := tailData[eocdOffset:]
+
+	// 解析 EOCD
+	if len(eocdData) < 22 {
+		writeErrorResponse(ctx, w, toAPIError(ctx, errors.New("invalid ZIP: truncated EOCD")), r.URL)
+		return
+	}
+	rawCDOffset := binary.LittleEndian.Uint32(eocdData[16:20])
+	rawCDSize := binary.LittleEndian.Uint32(eocdData[12:16])
+	rawCDEntryCount := binary.LittleEndian.Uint16(eocdData[8:10])
+	rawTotalEntries := binary.LittleEndian.Uint16(eocdData[10:12])
+
+	cdOffset := int64(rawCDOffset)
+	cdSize := int64(rawCDSize)
+	cdEntryCount := int(rawCDEntryCount)
+
+	// ZIP64 检测：32-bit 值 = 0xFFFFFFFF 或 16-bit = 0xFFFF 表示 ZIP64 扩展
+	needZip64 := rawCDOffset == 0xFFFFFFFF || rawCDSize == 0xFFFFFFFF ||
+		rawCDEntryCount == 0xFFFF || rawTotalEntries == 0xFFFF
+
+	if needZip64 {
+		if eocdOffset < 20 {
+			writeErrorResponse(ctx, w, toAPIError(ctx, errors.New("invalid ZIP64: locator not in tail data")), r.URL)
+			return
+		}
+		locData := tailData[eocdOffset-20 : eocdOffset]
+		if binary.LittleEndian.Uint32(locData[0:4]) != 0x07064b50 {
+			writeErrorResponse(ctx, w, toAPIError(ctx, errors.New("invalid ZIP64: locator signature not found")), r.URL)
+			return
+		}
+		zip64RecordOffset := int64(binary.LittleEndian.Uint64(locData[8:16]))
+
+		if zip64RecordOffset < 0 || zip64RecordOffset > archiveSize-56 {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidRequest), r.URL)
+			return
+		}
+		zip64InTail := zip64RecordOffset - tailStart
+		var zip64Rec []byte
+		if zip64InTail >= 0 && zip64InTail+56 <= int64(len(tailData)) {
+			zip64Rec = tailData[zip64InTail:]
+		} else {
+			rsZ64 := &HTTPRangeSpec{Start: zip64RecordOffset, End: zip64RecordOffset + 55}
+			grZ64, err := objectAPI.GetObjectNInfo(ctx, bucket, zipPath, rsZ64, nil, opts)
+			if err != nil {
+				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+				return
+			}
+			defer grZ64.Close()
+			decZ64, err := crypto.NewCTRDecryptReaderAt(grZ64, ctrKey, ctrIV, zip64RecordOffset)
+			if err != nil {
+				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+				return
+			}
+			zip64Rec, err = io.ReadAll(decZ64)
+			if err != nil {
+				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+				return
+			}
+		}
+
+		if binary.LittleEndian.Uint32(zip64Rec[0:4]) != 0x06064b50 {
+			writeErrorResponse(ctx, w, toAPIError(ctx, errors.New("invalid ZIP64: record signature not found")), r.URL)
+			return
+		}
+
+		if rawCDSize == 0xFFFFFFFF {
+			cdSize = int64(binary.LittleEndian.Uint64(zip64Rec[40:48]))
+		}
+		if rawCDOffset == 0xFFFFFFFF {
+			cdOffset = int64(binary.LittleEndian.Uint64(zip64Rec[48:56]))
+		}
+		if rawCDEntryCount == 0xFFFF || rawTotalEntries == 0xFFFF {
+			cdEntryCount = int(binary.LittleEndian.Uint64(zip64Rec[32:40]))
+		}
+	}
+
+	// 获取 Central Directory 数据
+	if cdOffset < 0 || cdSize <= 0 || cdSize > archiveSize-cdOffset || cdEntryCount < 0 {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidRequest), r.URL)
+		return
+	}
+	var cdData []byte
+	cdInTailStart := cdOffset - tailStart
+	if cdInTailStart >= 0 && cdInTailStart+cdSize <= int64(len(tailData)) {
+		cdData = tailData[cdInTailStart : cdInTailStart+cdSize]
+	} else {
+		// CD 不在尾部数据中，需要额外 Range 请求
+		rsCD := &HTTPRangeSpec{Start: cdOffset, End: cdOffset + cdSize - 1}
+		grCD, err := objectAPI.GetObjectNInfo(ctx, bucket, zipPath, rsCD, nil, opts)
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		defer grCD.Close()
+		decCD, err := crypto.NewCTRDecryptReaderAt(grCD, ctrKey, ctrIV, cdOffset)
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		cdData, err = io.ReadAll(decCD)
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		// 取 CD 部分（后面可能还有 EOCD，忽略）
+		if int64(len(cdData)) > cdSize {
+			cdData = cdData[:cdSize]
+		}
+	}
+
+	// 遍历 Central Directory 查找目标文件
+	var fileOffset int64
+	var compSize, uncompSize uint64
+	var compMethod uint16
+	var modTime, modDate uint16
+	found := false
+
+	cdReader := bytes.NewReader(cdData)
+	for i := 0; i < cdEntryCount; i++ {
+		var sig uint32
+		if err := binary.Read(cdReader, binary.LittleEndian, &sig); err != nil {
+			break
+		}
+		if sig != 0x02014b50 {
+			break
+		}
+
+		// Skip version(2) + version(2) + flags(2) = 6 bytes
+		cdReader.Seek(6, io.SeekCurrent)
+
+		// Read compression method, mod time, mod date
+		binary.Read(cdReader, binary.LittleEndian, &compMethod)
+		binary.Read(cdReader, binary.LittleEndian, &modTime)
+		binary.Read(cdReader, binary.LittleEndian, &modDate)
+
+		// Skip crc32(4)
+		cdReader.Seek(4, io.SeekCurrent)
+
+		// Read sizes (32-bit, may be 0xFFFFFFFF for ZIP64)
+		var rawComp, rawUncomp uint32
+		binary.Read(cdReader, binary.LittleEndian, &rawComp)
+		binary.Read(cdReader, binary.LittleEndian, &rawUncomp)
+
+		// Read variable field lengths
+		var fnameLen, extraLen, commentLen uint16
+		binary.Read(cdReader, binary.LittleEndian, &fnameLen)
+		binary.Read(cdReader, binary.LittleEndian, &extraLen)
+		binary.Read(cdReader, binary.LittleEndian, &commentLen)
+
+		// Skip disk_start(2) + internal_attrs(2) + external_attrs(4) = 8
+		cdReader.Seek(8, io.SeekCurrent)
+
+		// Read local header offset (32-bit, may be 0xFFFFFFFF for ZIP64)
+		var rawLocalOff uint32
+		binary.Read(cdReader, binary.LittleEndian, &rawLocalOff)
+
+		// Read filename
+		fname := make([]byte, fnameLen)
+		if _, err := io.ReadFull(cdReader, fname); err != nil {
+			break
+		}
+
+		// 默认使用 32-bit 值；ZIP64 extra field 会覆盖哨兵值
+		compSize = uint64(rawComp)
+		uncompSize = uint64(rawUncomp)
+		fileOffset = int64(rawLocalOff)
+
+		if rawComp == 0xFFFFFFFF || rawUncomp == 0xFFFFFFFF || rawLocalOff == 0xFFFFFFFF {
+			// 需要从 ZIP64 extra field 读取真实的 64-bit 值
+			if extraLen > 0 {
+				extraData := make([]byte, extraLen)
+				if _, err := io.ReadFull(cdReader, extraData); err != nil {
+					break
+				}
+				for pos := 0; pos+4 <= len(extraData); {
+					tag := binary.LittleEndian.Uint16(extraData[pos:])
+					size := int(binary.LittleEndian.Uint16(extraData[pos+2:]))
+					pos += 4
+					if tag == 0x0001 && pos+size <= len(extraData) {
+						data := extraData[pos : pos+size]
+						idx := 0
+						if rawUncomp == 0xFFFFFFFF && idx+8 <= len(data) {
+							uncompSize = binary.LittleEndian.Uint64(data[idx:])
+							idx += 8
+						}
+						if rawComp == 0xFFFFFFFF && idx+8 <= len(data) {
+							compSize = binary.LittleEndian.Uint64(data[idx:])
+							idx += 8
+						}
+						if rawLocalOff == 0xFFFFFFFF && idx+8 <= len(data) {
+							fileOffset = int64(binary.LittleEndian.Uint64(data[idx:]))
+						}
+						break
+					}
+					pos += size
+				}
+			}
+			cdReader.Seek(int64(commentLen), io.SeekCurrent)
+		} else {
+			cdReader.Seek(int64(extraLen)+int64(commentLen), io.SeekCurrent)
+		}
+
+		if string(fname) == objectPath {
+			found = true
+			break
+		}
+	}
+
+	if !found {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrNoSuchKey), r.URL)
+		return
+	}
+
+	// 阶段2：Range 请求目标文件的数据段
+	if fileOffset < 0 || fileOffset > archiveSize-30 || compSize > uint64(archiveSize-fileOffset) || int64(uncompSize) < 0 {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidRequest), r.URL)
+		return
+	}
+	dataEnd := fileOffset + int64(compSize) + 30 + 2*65535
+	if dataEnd > archiveSize {
+		dataEnd = archiveSize
+	}
+	rsFile := &HTTPRangeSpec{Start: fileOffset, End: dataEnd - 1}
+	grFile, err := objectAPI.GetObjectNInfo(ctx, bucket, zipPath, rsFile, nil, opts)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+	defer grFile.Close()
+
+	decFile, err := crypto.NewCTRDecryptReaderAt(grFile, ctrKey, ctrIV, fileOffset)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+	// 流式读取 local file header（30 字节固定头）
+	var headerBuf [30]byte
+	if _, err := io.ReadFull(decFile, headerBuf[:]); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, errors.New("invalid ZIP: truncated local header")), r.URL)
+		return
+	}
+	localFnameLen := int(binary.LittleEndian.Uint16(headerBuf[26:28]))
+	localExtraLen := int(binary.LittleEndian.Uint16(headerBuf[28:30]))
+
+	// 跳过 fname + extra 字段到达压缩数据起始位置
+	headerSkip := int64(localFnameLen + localExtraLen)
+	if headerSkip > 0 {
+		if _, err := io.CopyN(io.Discard, decFile, headerSkip); err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, errors.New("invalid ZIP: truncated header fields")), r.URL)
+			return
+		}
+	}
+
+	// 限制只读取 compSize 字节压缩数据，流式解压输出
+	limitedReader := io.LimitReader(decFile, int64(compSize))
+
+	// 转换 MS-DOS 日期时间
+	dosTime := time.Date(
+		int((modDate>>9)&0x7F)+1980,
+		time.Month((modDate>>5)&0x0F),
+		int(modDate&0x1F),
+		int((modTime>>11)&0x1F),
+		int((modTime>>5)&0x3F),
+		int((modTime&0x1F)*2),
+		0, time.UTC,
+	)
+
+	fileObjInfo := ObjectInfo{
+		Bucket:      bucket,
+		Name:        objectPath,
+		Size:        int64(uncompSize),
+		ModTime:     dosTime,
+		ContentType: mime.TypeByExtension(filepath.Ext(objectPath)),
+	}
+
+	if err = setObjectHeaders(ctx, w, fileObjInfo, nil, ObjectOptions{}); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+	w.Header().Del(xhttp.AcceptRanges)
+
+	switch compMethod {
+	case 0: // stored
+		_, err = xioutil.Copy(w, limitedReader)
+	case 8: // deflate
+		flateReader := flate.NewReader(limitedReader)
+		defer flateReader.Close()
+		_, err = xioutil.Copy(w, io.LimitReader(flateReader, int64(uncompSize)))
+	default:
+		err = fmt.Errorf("unsupported ZIP compression method: %d", compMethod)
+	}
+
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+}
+
+// findEOCDSignature 从数据末尾反向扫描 EOCD 签名，返回签名在数据中的偏移
+func findEOCDSignature(data []byte) int {
+	for i := len(data) - 22; i >= 0; i-- {
+		if data[i] == 0x50 && data[i+1] == 0x4b && data[i+2] == 0x05 && data[i+3] == 0x06 {
+			return i
+		}
+	}
+	return -1
+}
+
+// handleDecryptedTarExtraction 处理解密后的 TAR 文件提取
+// 利用 SM4-CTR 随机解密能力，逐文件跳跃扫描 tar header，避免全量遍历
+func (api objectAPIHandlers) handleDecryptedTarExtraction(ctx context.Context, objectAPI ObjectLayer, bucket, zipPath, objectPath string, archiveSize int64, w http.ResponseWriter, r *http.Request, opts ObjectOptions, ctrKey, ctrIV []byte) {
+	var offset int64
+
+	for {
+		if offset+512 > archiveSize {
+			break
+		}
+
+		// Range 请求 512 字节 tar header
+		rs := &HTTPRangeSpec{Start: offset, End: offset + 511}
+		gr, err := objectAPI.GetObjectNInfo(ctx, bucket, zipPath, rs, nil, opts)
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+
+		// CTR 解密 header 段
+		decHeader, err := crypto.NewCTRDecryptReaderAt(gr, ctrKey, ctrIV, offset)
+		if err != nil {
+			gr.Close()
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+
+		var headerBuf [512]byte
+		if _, err := io.ReadFull(decHeader, headerBuf[:]); err != nil {
+			gr.Close()
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		gr.Close()
+
+		// 解析文件名（offset=0, 100 字节）
+		name := strings.TrimRight(string(headerBuf[:100]), "\x00")
+		if name == "" {
+			break // 两个全零 block 表示 tar 结束
+		}
+
+		// 解析文件大小（offset=124, 12 字节，支持 octal 和 base-256）
+		size := parseTarNumeric(headerBuf[124:136])
+		if size < 0 || size > archiveSize-offset-512 {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidRequest), r.URL)
+			return
+		}
+
+		// type flag at offset=156
+		typeFlag := headerBuf[156]
+
+		if name == objectPath && typeFlag != '5' { // '5' = directory
+			// 找到目标文件
+			modTime := parseTarTime(headerBuf[136:148])
+
+			fileObjInfo := ObjectInfo{
+				Bucket:      bucket,
+				Name:        objectPath,
+				Size:        size,
+				ModTime:     modTime,
+				ContentType: mime.TypeByExtension(filepath.Ext(objectPath)),
+			}
+
+			if err = setObjectHeaders(ctx, w, fileObjInfo, nil, ObjectOptions{}); err != nil {
+				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+				return
+			}
+			w.Header().Del(xhttp.AcceptRanges)
+
+			if size > 0 {
+				// 使用并行解密（流式管道模式），配置从环境变量加载
+				dataOffset := offset + 512
+
+				decryptor := crypto.NewParallelDecryptorFromEnv(ctrKey, ctrIV)
+
+				err := decryptor.Decrypt(
+					ctx,
+					func(off int64, sz int64) (io.ReadCloser, error) {
+						rs := &HTTPRangeSpec{
+							Start: dataOffset + off,
+							End:   dataOffset + off + sz - 1,
+						}
+						return objectAPI.GetObjectNInfo(ctx, bucket, zipPath, rs, nil, opts)
+					},
+					w,
+					size,
+					dataOffset, // baseOffset: 密文数据在文件中的起始偏移量(用于CTR计数器)
+				)
+				if err != nil {
+					writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+					return
+				}
+			}
+			return
+		}
+
+		// 跳过文件数据到下一个 header
+		paddedSize := ((size + 511) / 512) * 512
+		offset += 512 + paddedSize
+	}
+
+	writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrNoSuchKey), r.URL)
+}
+
+// parseTarNumeric 解析 tar header 中的数字字段
+// 支持 octal（八进制 ASCII）和 base-256（二进制大端）两种编码
+func parseTarNumeric(b []byte) int64 {
+	if len(b) == 0 {
+		return 0
+	}
+	// base-256 编码：首字节最高位为 1
+	if b[0]&0x80 != 0 {
+		var x int64
+		for _, c := range b {
+			x = (x << 8) | int64(c)
+		}
+		return x
+	}
+	// octal 编码：去除尾部空格/NUL，按八进制解析
+	s := strings.TrimRight(string(b), "\x00 ")
+	if s == "" {
+		return 0
+	}
+	v, err := strconv.ParseInt(s, 8, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+// parseTarTime 解析 tar header 中的 octal 时间戳
+func parseTarTime(buf []byte) time.Time {
+	return time.Unix(parseTarNumeric(buf), 0)
 }

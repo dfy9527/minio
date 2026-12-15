@@ -164,6 +164,7 @@ func registerAdminRouter(router *mux.Router, enableConfigOps bool) {
 		// StorageInfo operations
 		adminRouter.Methods(http.MethodGet).Path(adminVersion + "/storageinfo").HandlerFunc(adminMiddleware(adminAPI.StorageInfoHandler, traceAllFlag))
 		// DataUsageInfo operations
+		adminRouter.Methods(http.MethodPost).Path(adminVersion + "/directory-usage").HandlerFunc(adminMiddleware(adminAPI.DirectoryUsageHandler, traceAllFlag))
 		adminRouter.Methods(http.MethodGet).Path(adminVersion + "/datausageinfo").HandlerFunc(adminMiddleware(adminAPI.DataUsageInfoHandler, traceAllFlag))
 		// Metrics operation
 		adminRouter.Methods(http.MethodGet).Path(adminVersion + "/metrics").HandlerFunc(adminMiddleware(adminAPI.MetricsHandler, traceHdrsS3HFlag))

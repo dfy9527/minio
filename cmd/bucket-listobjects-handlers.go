@@ -200,13 +200,23 @@ func (api objectAPIHandlers) listObjectsV2Handler(ctx context.Context, w http.Re
 		err               error
 	)
 
-	if r.Header.Get(xMinIOExtract) == "true" && strings.Contains(prefix, archivePattern) {
-		// Initiate a list objects operation inside a zip file based in the input params
-		listObjectsV2Info, err = listObjectsV2InArchive(ctx, objectAPI, bucket, prefix, token, delimiter, maxKeys, startAfter, r.Header)
+	if isExtractEnabled(r) {
+		if pattern, matched := matchesArchivePattern(prefix); matched {
+			archive, _, _ := splitArchiveExtensionPath(prefix, pattern)
+			if code := checkRequestAuthType(ctx, r, policy.GetObjectAction, bucket, archive); code != ErrNone {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+				return
+			}
+			if pattern != archivePattern {
+				listObjectsV2Info, err = listObjectsV2InTar(ctx, objectAPI, bucket, prefix, token, delimiter, maxKeys, startAfter, r.Header)
+			} else {
+				// Initiate a list objects operation inside a zip file based in the input params
+				listObjectsV2Info, err = listObjectsV2InArchive(ctx, objectAPI, bucket, prefix, token, delimiter, maxKeys, startAfter, r.Header)
+			}
+		} else {
+			listObjectsV2Info, err = objectAPI.ListObjectsV2(ctx, bucket, prefix, token, delimiter, maxKeys, fetchOwner, startAfter)
+		}
 	} else {
-		// Initiate a list objects operation based on the input params.
-		// On success would return back ListObjectsInfo object to be
-		// marshaled into S3 compatible XML header.
 		listObjectsV2Info, err = objectAPI.ListObjectsV2(ctx, bucket, prefix, token, delimiter, maxKeys, fetchOwner, startAfter)
 	}
 	if err != nil {
