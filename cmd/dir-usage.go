@@ -22,9 +22,8 @@ type usageSystem struct {
 	local    chan usageSegment
 	// Cache immutable directory shards by unique object path. Never share
 	// mutable file maps between a publisher and an API reader.
-	cacheMu      sync.Mutex
-	cache        map[string]usagePart
-	cacheEntries int
+
+	querySlots chan struct{}
 	// Only the active consumer advances this cursor. Replays are idempotent.
 	cursor  string
 	cleaned sync.Map
@@ -45,7 +44,7 @@ type usageRecord struct {
 }
 
 func newUsageSystem(api ObjectLayer) *usageSystem {
-	return &usageSystem{api: api, requests: make(chan usageRequest, 1024), local: make(chan usageSegment, 256), cache: make(map[string]usagePart)}
+	return &usageSystem{api: api, requests: make(chan usageRequest, 1024), local: make(chan usageSegment, 256), querySlots: make(chan struct{}, 32)}
 }
 
 type usageSegment struct {

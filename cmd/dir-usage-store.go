@@ -34,9 +34,9 @@ type usageTxn struct {
 	manifest usageManifest
 	loaded   map[string]usagePart
 	changed  map[string]bool
-	readOnly bool
-	bucket   string
-	spill    *usageSpill
+
+	bucket string
+	spill  *usageSpill
 }
 
 func (s *usageSystem) open(ctx context.Context, bucket string) (*usageTxn, error) {
@@ -64,44 +64,32 @@ func (t *usageTxn) part(id string) (usagePart, error) {
 	if m := t.loaded[id]; m != nil {
 		return m, nil
 	}
-	m := usagePart{}
-	if path := t.manifest.Parts[id]; path != "" {
-		if t.readOnly {
-			t.sys.cacheMu.Lock()
-			cached := t.sys.cache[t.base+path]
-			t.sys.cacheMu.Unlock()
-			if cached != nil {
-				t.loaded[id] = cached
-				return cached, nil
-			}
-		}
-		data, _, err := readConfigWithMetadata(t.ctx, t.sys.api, t.base+path, ObjectOptions{NoLock: true})
-		if err != nil {
-			return nil, err
-		}
-		if err = json.Unmarshal(data, &m); err != nil {
-			return nil, err
-		}
-		if m == nil {
-			return nil, errors.New("invalid directory usage shard")
-		}
-		if t.readOnly && len(m) <= 65536 {
-			t.sys.cacheMu.Lock()
-			if len(t.sys.cache) >= 1024 || t.sys.cacheEntries+len(m) > 65536 {
-				clear(t.sys.cache)
-				t.sys.cacheEntries = 0
-			}
-			if _, ok := t.sys.cache[t.base+path]; !ok {
-				t.sys.cache[t.base+path] = m
-				t.sys.cacheEntries += len(m)
-			}
-			t.sys.cacheMu.Unlock()
-		}
+	m, err := t.readPart(t.ctx, id)
+	if err == nil {
+		t.loaded[id] = m
 	}
-	t.loaded[id] = m
-	return m, nil
+	return m, err
 }
 
+// readPart only reads the pinned manifest. Parallel queries never touch loaded.
+func (t *usageTxn) readPart(ctx context.Context, id string) (usagePart, error) {
+	path := t.manifest.Parts[id]
+	if path == "" {
+		return usagePart{}, nil
+	}
+	data, _, err := readConfigWithMetadata(ctx, t.sys.api, t.base+path, ObjectOptions{NoLock: true})
+	if err != nil {
+		return nil, err
+	}
+	var m usagePart
+	if err = json.Unmarshal(data, &m); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return nil, errors.New("invalid directory usage shard")
+	}
+	return m, nil
+}
 func (t *usageTxn) set(key string, next usageValue) error {
 	id := usageShard("f", key)
 	files, err := t.part(id)

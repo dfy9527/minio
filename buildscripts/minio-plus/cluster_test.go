@@ -190,6 +190,21 @@ func TestClusterRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	verify(t, urls[1], 136, 16)
+	if _, err := request(t.Context(), http.MethodPut, urls[0]+"/plus-empty", ""); err != nil {
+		t.Fatal(err)
+	}
+	const batch = `[{"bucket":"plus-test","prefixes":["a","a/"]},{"bucket":"plus-empty","prefixes":[""]},{"bucket":"plus-missing","prefixes":[""]},{"bucket":"plus-test","prefixes":[""]}]`
+	data, err := request(t.Context(), http.MethodPost, urls[2]+"/minio/admin/v3/directory-usage", batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []struct {
+		Bucket, Status string
+		Items          []item
+	}
+	if err = json.Unmarshal(data, &got); err != nil || len(got) != 4 || got[0].Bucket != "plus-test" || !slices.Equal(got[0].Items, []item{{"a/", 136, 16}, {"a/", 136, 16}}) || !slices.Equal(got[1].Items, []item{{"", 0, 0}}) || got[2].Status != "not_found" || !slices.Equal(got[3].Items, []item{{"", 136, 16}}) {
+		t.Fatalf("unexpected multi-bucket response: %s", data)
+	}
 	mutate(2, http.MethodPut, "/a/b/0", "xyz")
 	docker(t, "kill", ids[0])
 	mutate(3, http.MethodDelete, "/a/b/1", "")
