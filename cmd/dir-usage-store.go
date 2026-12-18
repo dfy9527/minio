@@ -429,6 +429,9 @@ func (s *usageSystem) rebuild(ctx context.Context, observed, id string) error {
 		return err
 	}
 	for _, b := range buckets {
+		if c := capacityCurrent.Load(); c != nil && c.bucket == b.Name {
+			continue
+		}
 		if err = s.initialize(ctx, b.Name, false); err != nil && !isErrBucketNotFound(err) {
 			return err
 		}

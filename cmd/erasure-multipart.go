@@ -1464,6 +1464,11 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 		return oi, usageErr
 	}
 	defer finishUsage()
+	doneCap, capErr := beginCapPut(bucket, object, fi.Metadata, opts, &oi, &err)
+	if capErr != nil {
+		return ObjectInfo{}, capErr
+	}
+	defer doneCap()
 	onlineDisks, versions, oldDataDir, err := renameData(ctx, onlineDisks, minioMetaMultipartBucket, uploadIDPath,
 		partsMetadata, bucket, object, writeQuorum)
 	if err != nil {

@@ -191,6 +191,11 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 	}
 
 	// Write unique `xl.meta` for each disk.
+	doneCap, capErr := beginCapPut(dstBucket, dstObject, fi.Metadata, dstOpts, &oi, &err)
+	if capErr != nil {
+		return oi, capErr
+	}
+	defer doneCap()
 	ctx, finishUsage, usageErr := beginUsage(ctx, dstBucket, false, dstObject)
 	if usageErr != nil {
 		return oi, usageErr
@@ -1575,6 +1580,11 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 		return ObjectInfo{}, usageErr
 	}
 	defer finishUsage()
+	doneCap, capErr := beginCapPut(bucket, object, userDefined, opts, &objInfo, &err)
+	if capErr != nil {
+		return ObjectInfo{}, capErr
+	}
+	defer doneCap()
 	// Rename the successfully written temporary object to final location.
 	onlineDisks, versions, oldDataDir, err := renameData(ctx, onlineDisks, minioMetaTmpBucket, tempObj, partsMetadata, bucket, object, writeQuorum)
 	if err != nil {
@@ -1670,7 +1680,7 @@ func (er erasureObjects) deleteObjectVersion(ctx context.Context, bucket, object
 // into smaller bulks if some object names are found to be duplicated in the delete list, splitting
 // into smaller bulks will avoid holding twice the write lock of the duplicated object names.
 func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions) ([]DeletedObject, []error) {
-	if activeUsage.Load() != nil && !isMinioMetaBucketName(bucket) {
+	if activeUsage.Load() != nil && capacityFor(bucket) == nil && !isMinioMetaBucketName(bucket) {
 		keys := make([]string, len(objects))
 		for i, o := range objects {
 			keys[i] = o.ObjectName
@@ -2017,6 +2027,17 @@ func (er erasureObjects) DeleteObject(ctx context.Context, bucket, object string
 	versionFound := true
 	objInfo = ObjectInfo{VersionID: opts.VersionID} // version id needed in Delete API response.
 	goi, _, gerr := er.getObjectInfoAndQuorum(ctx, bucket, object, opts)
+	if opts.capacityExpectedID != "" {
+		if gerr != nil {
+			return ObjectInfo{}, gerr
+		}
+		if goi.capacityWriteID == "" {
+			return ObjectInfo{}, errCapacityCorrupt
+		}
+		if goi.capacityWriteID != opts.capacityExpectedID {
+			return goi, nil
+		}
+	}
 	tryDel := false
 	if gerr != nil && goi.Name == "" {
 		if _, ok := gerr.(InsufficientReadQuorum); ok {

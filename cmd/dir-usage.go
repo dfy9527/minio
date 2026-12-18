@@ -72,7 +72,7 @@ func (s *usageSystem) lock(ctx context.Context, name string, shared bool) (conte
 // including ambiguous failures. WAL records are invalidations, not deltas.
 func beginUsage(ctx context.Context, bucket string, prefix bool, keys ...string) (context.Context, func(), error) {
 	s := activeUsage.Load()
-	if s == nil || isMinioMetaBucketName(bucket) || len(keys) == 0 {
+	if s == nil || capacityFor(bucket) != nil || isMinioMetaBucketName(bucket) || len(keys) == 0 {
 		return ctx, func() {}, nil
 	}
 	ctx, release, err := s.lock(ctx, "gate/"+bucket, true)

@@ -152,6 +152,7 @@ func (fi FileInfo) ToObjectInfo(bucket, object string, versioned bool) ObjectInf
 	// response headers. e.g, X-Minio-* or X-Amz-*.
 	// Tags have also been extracted, we remove that as well.
 	objInfo.UserDefined = cleanMetadata(fi.Metadata)
+	objInfo.capacityWriteID = fi.Metadata[capWriteKey]
 
 	// All the parts per object.
 	objInfo.Parts = fi.Parts

@@ -193,6 +193,9 @@ func newErasureServerPools(ctx context.Context, endpointServerPools EndpointServ
 	})
 
 	if enableUsage.Load() {
+		if err := startCapacity(z); err != nil {
+			return nil, err
+		}
 		usage := newUsageSystem(z)
 		go usage.writeLoop(GlobalContext)
 		activeUsage.Store(usage)
@@ -662,6 +665,7 @@ func (z *erasureServerPools) getPoolIdx(ctx context.Context, bucket, object stri
 }
 
 func (z *erasureServerPools) Shutdown(ctx context.Context) error {
+	stopCapacity(z)
 	g := errgroup.WithNErrs(len(z.serverPools))
 
 	for index := range z.serverPools {
@@ -857,6 +861,9 @@ func (z *erasureServerPools) NSScanner(ctx context.Context, updates chan<- DataU
 // even if one of the sets fail to create buckets, we proceed all the successful
 // operations.
 func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts MakeBucketOptions) error {
+	if c := capacityCurrent.Load(); c != nil && c.bucket == bucket && (opts.LockEnabled || opts.VersioningEnabled || opts.ForceCreate) {
+		return errInvalidArgument
+	}
 	// Verify if bucket is valid.
 	if !isMinioMetaBucketName(bucket) {
 		if err := s3utils.CheckValidBucketNameStrict(bucket); err != nil {
@@ -913,6 +920,9 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 	}
 
 	globalBucketMetadataSys.Set(bucket, meta)
+	if c := capacityCurrent.Load(); c != nil && c.bucket == bucket && !opts.ForceCreate {
+		return c.initBucket()
+	}
 	if usage != nil && !isMinioMetaBucketName(bucket) && !opts.ForceCreate {
 		return usage.baseline(ctx, bucket, true)
 	}
@@ -1141,6 +1151,13 @@ func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, pr
 }
 
 func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, object string, opts ObjectOptions) (objInfo ObjectInfo, err error) {
+	c := capacityFor(bucket)
+	if opts.capacityExpectedID != "" && c == nil {
+		return objInfo, errCapacityCorrupt
+	}
+	if c != nil && opts.DeletePrefix {
+		return objInfo, errInvalidArgument
+	}
 	if err = checkDelObjArgs(ctx, bucket, object); err != nil {
 		return objInfo, err
 	}
@@ -1173,6 +1190,29 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		return objInfo, err
 	}
 
+	if c != nil {
+		if opts.Versioned || opts.VersionSuspended || opts.VersionID != "" || pinfo.Err != nil {
+			return objInfo, errInvalidArgument
+		}
+		if opts.capacityExpectedID != "" {
+			if globalBucketVersioningSys.Enabled(bucket) || globalBucketVersioningSys.Suspended(bucket) || pinfo.ObjInfo.capacityWriteID == "" {
+				return objInfo, errCapacityCorrupt
+			}
+			if pinfo.ObjInfo.capacityWriteID != opts.capacityExpectedID {
+				return pinfo.ObjInfo, nil
+			}
+		} else if !opts.DataMovement {
+			done, e := c.prepareDelete(decodeDirObject(object))
+			if e != nil {
+				return objInfo, e
+			}
+			defer func() {
+				if e := done(err == nil, 0); e != nil && err == nil {
+					err = e
+				}
+			}()
+		}
+	}
 	// Delete marker already present we are not going to create new delete markers.
 	if pinfo.ObjInfo.DeleteMarker && opts.VersionID == "" {
 		pinfo.ObjInfo.Name = decodeDirObject(object)
@@ -1277,6 +1317,25 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	}
 	ctx = lkctx.Context()
 	defer multiDeleteLock.Unlock(lkctx)
+	if c := capacityFor(bucket); c != nil {
+		for i, o := range objects {
+			if derrs[i] != nil {
+				continue
+			}
+			done, e := c.prepareDelete(decodeDirObject(o.ObjectName))
+			if e != nil {
+				for j := range derrs {
+					derrs[j] = e
+				}
+				return dobjects, derrs
+			}
+			defer func() {
+				if e := done(derrs[i] == nil, 0); e != nil {
+					derrs[i] = e
+				}
+			}()
+		}
+	}
 
 	dObjectsByPool := make([][]DeletedObject, len(z.serverPools))
 	dErrsByPool := make([][]error, len(z.serverPools))
@@ -2074,6 +2133,9 @@ func (z *erasureServerPools) ClearUploadID(uploadID string) error {
 // even if one of the serverPools fail to delete buckets, we proceed to
 // undo a successful operation.
 func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, opts DeleteBucketOptions) error {
+	if capacityFor(bucket) != nil {
+		return errInvalidArgument
+	}
 	if isMinioMetaBucketName(bucket) {
 		return BucketNameInvalid{Bucket: bucket}
 	}

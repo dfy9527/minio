@@ -61,6 +61,7 @@ const (
 
 // ObjectOptions represents object options for ObjectLayer object operations
 type ObjectOptions struct {
+	capacityExpectedID   string
 	ServerSideEncryption encrypt.ServerSide
 	VersionSuspended     bool      // indicates if the bucket was previously versioned but is currently suspended.
 	Versioned            bool      // indicates if the bucket is versioned

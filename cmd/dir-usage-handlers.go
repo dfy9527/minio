@@ -65,6 +65,9 @@ func decodeUsageQueries(body io.Reader) ([]dirUsageQuery, bool, error) {
 // Pin the manifest until all shard readers have stopped.
 func (s *usageSystem) queryGroup(ctx context.Context, queries []dirUsageQuery, indices []int, out []dirUsageResult) (usageManifest, error) {
 	bucket := queries[indices[0]].Bucket
+	if c := capacityFor(bucket); c != nil {
+		return c.queryGroup(ctx, queries, indices, out)
+	}
 	ctx, release, err := s.lock(ctx, "view/"+bucket, true)
 	if err != nil {
 		return usageManifest{}, err
