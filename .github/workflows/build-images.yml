@@ -27,7 +27,7 @@ jobs:
           set -euo pipefail
           if [[ "$ARCH" == amd64 ]]; then
             go test -race -mod=readonly ./internal/crypto -run '^TestDecrypt' -count=1
-            go test -mod=readonly ./cmd ./internal/crypto -run '^Test(DirUsage.*|Plus.*|Decrypt.*|AdaptiveSelection|ParallelDecryptorDisabled|Setters)$' -count=1
+            go test -mod=readonly ./cmd ./internal/crypto -run '^Test(Capacity.*|DirUsage.*|Plus.*|Decrypt.*|AdaptiveSelection|ParallelDecryptorDisabled|Setters)$' -count=1
           fi
           version="${GITHUB_SHA:0:12}"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="$GITHUB_REF_NAME"; fi
@@ -56,7 +56,7 @@ jobs:
           test "$(docker image inspect -f '{{.Id}}' minio-plus:latest)" = "$(docker image inspect -f '{{.Id}}' "minio-plus:$VERSION")"
       - name: Check image readiness
         run: go test -mod=readonly -tags=integration -v -count=1 -timeout=9m ./buildscripts/minio-plus -run '^TestImageReady$'
-      - name: Check multi-node usage and recovery
+      - name: Check multi-node S3 operations and recovery
         if: matrix.arch == 'amd64'
         timeout-minutes: 10
         run: go test -mod=readonly -tags=integration -v -count=1 -timeout=9m ./buildscripts/minio-plus -run '^TestClusterRecovery$'

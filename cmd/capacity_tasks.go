@@ -1,9 +1,10 @@
 package cmd
 
 import (
+	"bufio"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,82 +44,101 @@ func stopCapacity(z *erasureServerPools) {
 		scannerLogIf(context.Background(), s.db.Close())
 	}
 }
-func (s *capacityStore) prepareDelete(key string) (func(bool, int64) error, error) {
-	return s.prepare(key, uuid.Nil)
-}
-func (s *capacityStore) queryGroup(ctx context.Context, queries []dirUsageQuery, indices []int, out []dirUsageResult) (usageManifest, error) {
+func (s *capacityStore) queryBatch(ctx context.Context, queries []dirUsageQuery) ([]dirUsageResult, usageManifest, error) {
+	if !s.ready.Load() {
+		return nil, usageManifest{}, errCapacityCorrupt
+	}
 	snap := s.db.NewSnapshot()
 	defer snap.Close()
 	var manifest usageManifest
 	stamp, e := capRead(snap, "Mupdated")
 	if e != nil {
-		return manifest, e
+		return nil, manifest, e
 	}
 	manifest.Generation = string(stamp)
 	manifest.UpdatedAt, e = time.Parse(time.RFC3339Nano, string(stamp))
 	if e != nil {
-		return manifest, e
+		return nil, manifest, e
 	}
 	seen := map[string]dirUsageItem{}
-	for _, i := range indices {
+	out := make([]dirUsageResult, len(queries))
+	for i, q := range queries {
+		root := s.roots[q.Bucket]
+		n, err := capNode(snap, root)
+		if err != nil {
+			return nil, manifest, err
+		}
+		if root == "" || n.id == 0 {
+			out[i] = dirUsageResult{Bucket: q.Bucket, Status: "uninitialized"}
+			continue
+		}
 		items := make([]dirUsageItem, len(queries[i].Prefixes))
 		for j, p := range queries[i].Prefixes {
 			if err := ctx.Err(); err != nil {
-				return manifest, err
+				return nil, manifest, err
 			}
 			if p != "" && !strings.HasSuffix(p, "/") {
 				p += "/"
 			}
-			if item, ok := seen[p]; ok {
+			if item, ok := seen[q.Bucket+"/"+p]; ok {
 				items[j] = item
 				continue
 			}
-			n, e := capDir(snap, p)
+			n, e := capDir(snap, root, p)
 			if e != nil {
-				return manifest, e
+				return nil, manifest, e
 			}
 			items[j] = dirUsageItem{p, n.size, n.count}
-			seen[p] = items[j]
+			seen[q.Bucket+"/"+p] = items[j]
 		}
-		out[i] = dirUsageResult{s.bucket, "ready", items}
+		out[i] = dirUsageResult{q.Bucket, "ready", items}
 	}
-	return manifest, nil
+	return out, manifest, nil
 }
 
-type capTask struct {
-	ID                      string
-	Digest                  string
-	State                   string
-	Total, Applied, Cleaned int
-	Bytes, Files            int64
+// Retain the previous digest format for retries after an upgrade.
+type deleteReceipt struct {
+	Digest string
+	Multi  bool
+}
+type capTarget struct {
+	Bucket, Path string
+	Dir          uint64
+	Write        uuid.UUID
 }
 
-func capTaskRead(r pebble.Reader, id string) (capTask, error) {
-	var job capTask
-	v, e := capRead(r, "Q"+id)
-	if e == nil && v != nil {
-		e = json.Unmarshal(v, &job)
+func manifestDigest(list []string, bucket string, multi bool) string {
+	h := sha256.New()
+	for _, k := range list {
+		if !multi {
+			k = strings.TrimPrefix(k, bucket+"/")
+		}
+		io.WriteString(h, capNumber(uint64(len(k)))+k)
 	}
-	return job, e
+	return fmt.Sprintf("%x", h.Sum(nil))
 }
-func capTaskSave(b *pebble.Batch, j capTask) error {
-	raw, e := json.Marshal(j)
-	if e != nil {
-		return e
-	}
-	return b.Set([]byte("Q"+j.ID), raw, nil)
-}
-func (s *capacityStore) submit(id string, keys []string) (capTask, error) {
-	var empty capTask
+func (s *capacityStore) submitPaths(id string, keys []string) error {
 	if _, e := uuid.Parse(id); e != nil || len(id) != 36 || len(keys) == 0 || len(keys) > 1000000 {
-		return empty, errInvalidArgument
+		return errInvalidArgument
 	}
 	sort.Strings(keys)
 	list := keys[:0]
 	prefix := ""
+	lastBucket := ""
 	for _, key := range keys {
-		if key == "" || key == "/" || len(key) > 1024 || !IsValidObjectName(key) && !IsValidObjectName(strings.TrimSuffix(key, "/")) {
-			return empty, errInvalidArgument
+		bucket, path, _ := strings.Cut(key, "/")
+		if s.roots[bucket] == "" || path == "" || path == "/" || len(path) > 1024 || !IsValidObjectName(path) && !IsValidObjectName(strings.TrimSuffix(path, "/")) {
+			return errInvalidArgument
+		}
+		if bucket != lastBucket {
+			n, e := capNode(s.db, s.roots[bucket])
+			if e != nil {
+				return e
+			}
+			if n.id == 0 {
+				return errInvalidArgument
+			}
+			lastBucket = bucket
 		}
 		if prefix != "" && strings.HasPrefix(key, prefix) || len(list) > 0 && list[len(list)-1] == key {
 			continue
@@ -128,134 +148,86 @@ func (s *capacityStore) submit(id string, keys []string) (capTask, error) {
 		}
 		list = append(list, key)
 	}
-	h := sha256.New()
-	for _, k := range list {
-		io.WriteString(h, capNumber(uint64(len(k)))+k)
+	multi := !strings.HasPrefix(list[0], s.bucket+"/") || !strings.HasPrefix(list[len(list)-1], s.bucket+"/")
+	receipt := deleteReceipt{Digest: manifestDigest(list, s.bucket, multi), Multi: multi}
+	s.order.Lock()
+	defer s.finishCommit()
+	if !s.ready.Load() || s.dirty {
+		return errCapacityCorrupt
 	}
-	digest := fmt.Sprintf("%x", h.Sum(nil))
-	s.submitMu.Lock()
-	defer s.submitMu.Unlock()
-	prev, e := capTaskRead(s.db, id)
+	raw, e := capRead(s.db, "Q"+id)
 	if e != nil {
-		return empty, e
+		return e
 	}
-	if prev.ID != "" {
-		if prev.Digest != digest {
-			return empty, errInvalidArgument
+	if raw != nil {
+		var prev deleteReceipt
+		if json.Unmarshal(raw, &prev) != nil {
+			return errCapacityCorrupt
 		}
-		return prev, nil
-	}
-	job := capTask{ID: id, Digest: digest, State: "accepted", Total: len(list)}
-	// Stage immutable chunks before the small, atomic acceptance record.
-	for i := 0; i < len(list); i += 4096 {
-		var raw []byte
-		previous := ""
-		for _, path := range list[i:min(i+4096, len(list))] {
-			common := 0
-			for common < len(previous) && common < len(path) && previous[common] == path[common] {
-				common++
-			}
-			raw = binary.BigEndian.AppendUint16(raw, uint16(common))
-			raw = binary.BigEndian.AppendUint16(raw, uint16(len(path)-common))
-			raw = append(raw, path[common:]...)
-			previous = path
+		if prev != receipt {
+			return errInvalidArgument
 		}
-		if e = s.db.Set([]byte("L"+id+digest+capNumber(uint64(i))), raw, pebble.Sync); e != nil {
-			return empty, e
-		}
+		return nil
 	}
 	b := s.db.NewBatch()
 	defer b.Close()
-	if e = capTaskSave(b, job); e != nil {
-		return empty, e
+	raw, e = json.Marshal(receipt)
+	if e != nil {
+		return e
 	}
-	s.order.Lock()
-	defer s.order.Unlock()
-	if e = b.Set([]byte("W"+capNumber(s.seq.Add(1))), []byte("Q"+id), nil); e != nil {
-		return empty, e
+	if e = b.Set([]byte("Q"+id), raw, nil); e != nil {
+		return e
 	}
-	return job, b.Commit(pebble.Sync)
+	// The last entry publishes cleanup even when its own path is absent.
+	for i, key := range list {
+		op := "X"
+		if i == len(list)-1 {
+			op = "Z"
+		}
+		if e = b.Set([]byte("W"+capNumber(s.seq)), []byte(op+id+key), nil); e != nil {
+			return e
+		}
+		s.seq++
+	}
+	e = b.Commit(pebble.Sync)
+	s.dirty = e != nil
+	return e
 }
 
-type capTarget struct {
-	Path  string
-	Dir   uint64
-	Write uuid.UUID
-}
-
-func (s *capacityStore) detach(t *capTxn, k, id string) error {
-	j, e := capTaskRead(t.b, id)
-	if e != nil {
-		return e
-	}
-	if j.ID == "" {
+func (s *capacityStore) applyDelete(t *capTxn, key, v []byte) error {
+	if len(v) <= 37 || len(key) != 9 {
 		return errCapacityCorrupt
 	}
-	key := "L" + id + j.Digest + capNumber(uint64(j.Applied))
-	raw, e := capRead(t.b, key)
-	if e != nil {
-		return e
-	}
-	if len(raw) == 0 {
+	id := string(v[1:37])
+	bucket, path, _ := strings.Cut(string(v[37:]), "/")
+	if s.roots[bucket] == "" || path == "" {
 		return errCapacityCorrupt
 	}
-	t.scan, e = s.db.NewIter(nil)
+	old, e := t.change(s.roots[bucket], path, strings.HasSuffix(path, "/"), nil)
 	if e != nil {
 		return e
 	}
-	defer t.scan.Close()
-	p := ""
-	for len(raw) > 0 {
-		if len(raw) < 4 {
-			return errCapacityCorrupt
-		}
-		common, n := int(binary.BigEndian.Uint16(raw)), int(binary.BigEndian.Uint16(raw[2:]))
-		raw = raw[4:]
-		if common > len(p) || n > len(raw) || n == 0 || common+n > 1024 {
-			return errCapacityCorrupt
-		}
-		p = p[:common] + string(raw[:n])
-		raw = raw[n:]
-		old, e := t.change(p, strings.HasSuffix(p, "/"), nil)
+	if old.id != 0 || old.write != uuid.Nil {
+		raw, e := json.Marshal(capTarget{bucket, path, old.id, old.write})
 		if e != nil {
 			return e
 		}
-		if old != (capacityNode{}) {
-			v, e := json.Marshal(capTarget{p, old.id, old.write})
-			if e != nil {
-				return e
-			}
-			if e = t.b.Set([]byte("C"+id+capNumber(uint64(j.Applied))), v, nil); e != nil {
-				return e
-			}
-			j.Bytes += old.size
-			j.Files += old.count
-		}
-		j.Applied++
-	}
-	if e = t.b.Delete([]byte(key), nil); e != nil {
-		return e
-	}
-	j.State = "applying"
-	if j.Applied == j.Total {
-		if e = t.b.Delete([]byte(k), nil); e != nil {
-			return e
-		}
-		j.State = "cleaning"
-		if e = t.b.Set([]byte("R"+id), []byte{1}, nil); e != nil {
+		if e = t.b.Set([]byte("C"+id+string(key[1:])), raw, nil); e != nil {
 			return e
 		}
 	}
-	if e = capTaskSave(t.b, j); e != nil {
-		return e
+	if v[0] == 'Z' {
+		return t.b.Set([]byte("R"+id), []byte{1}, nil)
 	}
-	if e = t.b.Set([]byte("Mupdated"), []byte(time.Now().UTC().Format(time.RFC3339Nano)), nil); e != nil {
-		return e
-	}
-	return t.commit()
+	return nil
 }
-func capFirst(r pebble.Reader, p string) (string, error) {
-	it, e := r.NewIter(&pebble.IterOptions{LowerBound: []byte(p)})
+
+func capFirst(r pebble.Reader, p string, after ...string) (string, error) {
+	lower := p
+	if len(after) > 0 {
+		lower = max(p, after[0])
+	}
+	it, e := r.NewIter(&pebble.IterOptions{LowerBound: []byte(lower)})
 	if e != nil {
 		return "", e
 	}
@@ -268,15 +240,20 @@ func capFirst(r pebble.Reader, p string) (string, error) {
 
 // Resume by walking only the detached tree. Each removed edge is a durable cursor.
 func (s *capacityStore) clean(ctx context.Context) (bool, error) {
-	ready, e := capFirst(s.db, "R")
+	// After a failure, try the next ready task before retrying this one.
+	if !s.ready.Load() {
+		return false, nil
+	}
+	ready, e := capFirst(s.db, "R", s.retryAfter)
+	if e == nil && ready == "" && s.retryAfter != "" {
+		ready, e = capFirst(s.db, "R")
+	}
+	s.retryAfter = ""
 	if e != nil || ready == "" {
 		return false, e
 	}
+	s.retryAfter = ready + "\x00"
 	id := ready[1:]
-	j, e := capTaskRead(s.db, id)
-	if e != nil {
-		return false, e
-	}
 	k, e := capFirst(s.db, "C"+id)
 	if e != nil {
 		return false, e
@@ -284,19 +261,24 @@ func (s *capacityStore) clean(ctx context.Context) (bool, error) {
 	b := s.db.NewBatch()
 	defer b.Close()
 	if k == "" {
-		j.State = "done"
-		j.Cleaned = j.Total
 		if e = b.Delete([]byte(ready), nil); e != nil {
 			return false, e
 		}
 	} else {
+		if len(k) != 1+len(id)+8 {
+			return false, errCapacityCorrupt
+		}
 		data, e := capRead(s.db, k)
 		if e != nil {
 			return false, e
 		}
 		var target capTarget
-		if e = json.Unmarshal(data, &target); e != nil {
-			return false, e
+		if json.Unmarshal(data, &target) != nil || target.Path == "" {
+			return false, errCapacityCorrupt
+		}
+		bucket := target.Bucket
+		if bucket == "" {
+			bucket = s.bucket
 		}
 		edge := k
 		for target.Dir != 0 {
@@ -329,10 +311,10 @@ func (s *capacityStore) clean(ctx context.Context) (bool, error) {
 				return false, ctx.Err()
 			case <-time.After(2 * time.Millisecond):
 			}
-			if target.Write == uuid.Nil || capacityFor(s.bucket) != s {
+			if target.Write == uuid.Nil || capacityFor(bucket) != s {
 				return false, errCapacityCorrupt
 			}
-			_, e = s.api.DeleteObject(ctx, s.bucket, target.Path, ObjectOptions{capacityExpectedID: target.Write.String()})
+			_, e = s.api.DeleteObject(ctx, bucket, target.Path, ObjectOptions{capacityExpectedID: target.Write.String()})
 			if e != nil && !isErrObjectNotFound(e) {
 				return false, e
 			}
@@ -340,14 +322,12 @@ func (s *capacityStore) clean(ctx context.Context) (bool, error) {
 		if e = b.Delete([]byte(edge), nil); e != nil {
 			return false, e
 		}
-		if edge == k {
-			j.Cleaned = int(binary.BigEndian.Uint64([]byte(k[len(k)-8:]))) + 1
-		}
 	}
-	if e = capTaskSave(b, j); e != nil {
+	if e = b.Commit(pebble.Sync); e != nil {
 		return false, e
 	}
-	return true, b.Commit(pebble.Sync)
+	s.retryAfter = ""
+	return true, nil
 }
 
 func (a adminAPIHandlers) CapacityDeleteHandler(w http.ResponseWriter, r *http.Request) {
@@ -364,46 +344,103 @@ func (a adminAPIHandlers) CapacityDeleteHandler(w http.ResponseWriter, r *http.R
 		Bucket, RequestID, Prefix string
 		Keys                      []string
 	}
-	fail := func(e error) { writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, e), r.URL) }
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<20))
-	dec.DisallowUnknownFields()
-	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF {
-		fail(errInvalidArgument)
-		return
+	fail := func(e error) {
+		if errors.Is(e, errCapacityCorrupt) {
+			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL)
+			return
+		}
+		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, e), r.URL)
 	}
-	s := capacityFor(req.Bucket)
-	if s == nil || globalBucketVersioningSys.Enabled(req.Bucket) || globalBucketVersioningSys.Suspended(req.Bucket) {
-		fail(errInvalidArgument)
-		return
-	}
-	var j capTask
-	var e error
-	if len(req.Keys) == 0 {
-		j, e = capTaskRead(s.db, req.RequestID)
-	} else {
-		if req.Prefix != "" && !strings.HasSuffix(req.Prefix, "/") {
+	body := http.MaxBytesReader(w, r.Body, 128<<20)
+	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))) {
+	case "", "identity":
+	case "gzip":
+		gz, e := gzip.NewReader(body)
+		if e != nil {
 			fail(errInvalidArgument)
 			return
 		}
-		total := 0
-		for i, k := range req.Keys {
+		defer gz.Close()
+		body = http.MaxBytesReader(w, gz, 128<<20)
+	default:
+		fail(errInvalidArgument)
+		return
+	}
+	reader := bufio.NewReader(body)
+	first, e := reader.ReadByte()
+	for e == nil && strings.ContainsRune(" \t\r\n", rune(first)) {
+		first, e = reader.ReadByte()
+	}
+	if e != nil || reader.UnreadByte() != nil {
+		fail(errInvalidArgument)
+		return
+	}
+	dec := json.NewDecoder(reader)
+	dec.DisallowUnknownFields()
+	type group struct {
+		Bucket string
+		Paths  []string
+	}
+	var groups []group
+	id := r.Header.Get("Idempotency-Key")
+	if first == '[' {
+		if dec.Decode(&groups) != nil {
+			fail(errInvalidArgument)
+			return
+		}
+		if id == "" {
+			id = uuid.NewString()
+		}
+	} else {
+		// Compatibility with previously signed single-bucket requests.
+		if dec.Decode(&req) != nil || id != "" && id != req.RequestID || req.Prefix != "" && !strings.HasSuffix(req.Prefix, "/") {
+			fail(errInvalidArgument)
+			return
+		}
+		id = req.RequestID
+		groups = []group{{req.Bucket, req.Keys}}
+	}
+	s := capacityCurrent.Load()
+	if s == nil || len(groups) == 0 || dec.Decode(new(any)) != io.EOF {
+		fail(errInvalidArgument)
+		return
+	}
+	count := 0
+
+	checked := map[string]bool{}
+	for _, g := range groups {
+		count += len(g.Paths)
+		if count > 1000000 || len(g.Paths) == 0 || s.roots[g.Bucket] == "" {
+			fail(errInvalidArgument)
+			return
+		}
+		if !checked[g.Bucket] {
+			if globalBucketVersioningSys.Enabled(g.Bucket) || globalBucketVersioningSys.Suspended(g.Bucket) {
+				fail(errInvalidArgument)
+				return
+			}
+			checked[g.Bucket] = true
+		}
+
+	}
+	keys := make([]string, 0, count)
+	total := 0
+	for _, g := range groups {
+		prefix := g.Bucket + "/" + req.Prefix
+		for _, k := range g.Paths {
 			total += len(req.Prefix) + len(k)
 			if k == "" || total > 128<<20 {
 				fail(errInvalidArgument)
 				return
 			}
-			req.Keys[i] = req.Prefix + k
+			keys = append(keys, prefix+k)
 		}
-		j, e = s.submit(req.RequestID, req.Keys)
 	}
+	e = s.submitPaths(id, keys)
 	if e != nil {
 		fail(e)
 		return
 	}
-	if j.ID == "" {
-		fail(errInvalidArgument)
-		return
-	}
-	data, _ := json.Marshal(j)
-	writeSuccessResponseJSON(w, data)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	io.WriteString(w, "success")
 }

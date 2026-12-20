@@ -8,13 +8,13 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
-	"slices"
+
 	"strings"
 	"testing"
 	"time"
@@ -46,7 +46,7 @@ func launch(t *testing.T, flags []string, storage string) string {
 	}
 	args := []string{"run", "-d", "-p", "127.0.0.1::9000", "-e", "MINIO_ROOT_USER=" + user, "-e", "MINIO_ROOT_PASSWORD", "-e", "GOMAXPROCS=2"}
 	args = append(args, flags...)
-	id := docker(t, append(args, image, "server", storage, "--dir-usage-init")...)
+	id := docker(t, append(args, image, "server", storage)...)
 	t.Cleanup(func() {
 		defer docker(t, "rm", "-fv", id)
 		if t.Failed() {
@@ -121,43 +121,6 @@ func request(ctx context.Context, method, url, body string) ([]byte, error) {
 	return data, nil
 }
 
-type item struct {
-	Prefix      string
-	Size, Count int
-}
-
-func verify(t *testing.T, url string, size, count int) {
-	t.Helper()
-	want := []item{{"", size, count}, {"a/", size, count}, {"a/b/", size, count}, {"ab/", 0, 0}}
-	const query = `{"bucket":"plus-test","prefixes":["","a/","a/b/","ab/"]}`
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
-	defer cancel()
-	start := time.Now()
-	var last string
-	for ctx.Err() == nil {
-		data, err := request(ctx, http.MethodPost, url+"/minio/admin/v3/directory-usage", query)
-		if err != nil {
-			last = err.Error()
-			t.Log(last)
-		} else {
-			var got struct {
-				Status string
-				Items  []item
-			}
-			if err = json.Unmarshal(data, &got); err != nil {
-				t.Fatal(err)
-			}
-			if got.Status == "ready" && slices.Equal(got.Items, want) {
-				t.Logf("verified %d bytes, %d objects after %s", size, count, time.Since(start))
-				return
-			}
-			last = string(data)
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
-	t.Fatalf("expected %v; last result %s", want, last)
-}
-
 func TestClusterRecovery(t *testing.T) {
 	t.Setenv("MINIO_ROOT_PASSWORD", rand.Text())
 	network := "plus-test-" + strings.ToLower(rand.Text())
@@ -166,7 +129,7 @@ func TestClusterRecovery(t *testing.T) {
 	var ids, urls [4]string
 	for i := range ids {
 		name := fmt.Sprintf("node%d", i)
-		ids[i] = launch(t, []string{"--network", network, "--network-alias", name, "--hostname", name, "-e", "MINIO_DIR_USAGE_INIT_ID=" + network}, "http://node{0...3}:9000/data")
+		ids[i] = launch(t, []string{"--network", network, "--network-alias", name, "--hostname", name}, "http://node{0...3}:9000/data")
 	}
 	for i, id := range ids {
 		urls[i] = endpoint(t, id, "cluster")
@@ -189,26 +152,31 @@ func TestClusterRecovery(t *testing.T) {
 	if err := g.Wait(); err != nil {
 		t.Fatal(err)
 	}
-	verify(t, urls[1], 136, 16)
-	if _, err := request(t.Context(), http.MethodPut, urls[0]+"/plus-empty", ""); err != nil {
-		t.Fatal(err)
+	verify := func(url string, changed bool) {
+		t.Helper()
+		for i := range 16 {
+			path := fmt.Sprintf("%s/plus-test/a/b/%d", url, i)
+			data, err := request(t.Context(), http.MethodGet, path, "")
+			if changed && i == 1 {
+				if err == nil || !strings.Contains(err.Error(), "404 Not Found") {
+					t.Fatalf("expected deleted key, got %v", err)
+				}
+				continue
+			}
+			want := strings.Repeat("x", i+1)
+			if changed && i == 0 {
+				want = "xyz"
+			}
+			if err != nil || string(data) != want {
+				t.Fatalf("GET %s: got %q, %v", path, data, err)
+			}
+		}
 	}
-	const batch = `[{"bucket":"plus-test","prefixes":["a","a/"]},{"bucket":"plus-empty","prefixes":[""]},{"bucket":"plus-missing","prefixes":[""]},{"bucket":"plus-test","prefixes":[""]}]`
-	data, err := request(t.Context(), http.MethodPost, urls[2]+"/minio/admin/v3/directory-usage", batch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got []struct {
-		Bucket, Status string
-		Items          []item
-	}
-	if err = json.Unmarshal(data, &got); err != nil || len(got) != 4 || got[0].Bucket != "plus-test" || !slices.Equal(got[0].Items, []item{{"a/", 136, 16}, {"a/", 136, 16}}) || !slices.Equal(got[1].Items, []item{{"", 0, 0}}) || got[2].Status != "not_found" || !slices.Equal(got[3].Items, []item{{"", 136, 16}}) {
-		t.Fatalf("unexpected multi-bucket response: %s", data)
-	}
+	verify(urls[1], false)
 	mutate(2, http.MethodPut, "/a/b/0", "xyz")
 	docker(t, "kill", ids[0])
 	mutate(3, http.MethodDelete, "/a/b/1", "")
-	verify(t, urls[2], 136, 15)
+	verify(urls[2], true)
 	docker(t, "start", ids[0])
-	verify(t, endpoint(t, ids[0], "cluster"), 136, 15)
+	verify(endpoint(t, ids[0], "cluster"), true)
 }

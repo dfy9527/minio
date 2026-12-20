@@ -6,6 +6,7 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/google/uuid"
 	"strings"
+	"time"
 )
 
 // All node keys share a fixed-width parent and kind. Names retain literal S3 bytes.
@@ -76,8 +77,8 @@ func capSave(b *pebble.Batch, k string, n capacityNode) error {
 	}
 	return b.Set([]byte(k), data, nil)
 }
-func capDir(r pebble.Reader, p string) (capacityNode, error) {
-	n, e := capNode(r, "Mroot")
+func capDir(r pebble.Reader, root, p string) (capacityNode, error) {
+	n, e := capNode(r, root)
 	for p != "" && e == nil && n.id != 0 {
 		var part string
 		part, p, _ = strings.Cut(p, "/")
@@ -91,7 +92,6 @@ type capTxn struct {
 	b    *pebble.Batch
 	dirs map[string]capacityNode
 	next uint64
-	scan *pebble.Iterator
 }
 
 func capBegin(db *pebble.DB) (*capTxn, error) {
@@ -113,11 +113,14 @@ func (t *capTxn) commit() error {
 	if e := t.b.Set([]byte("Mnext"), []byte(capNumber(t.next)), nil); e != nil {
 		return e
 	}
+	if e := t.b.Set([]byte("Mupdated"), []byte(time.Now().UTC().Format(time.RFC3339Nano)), nil); e != nil {
+		return e
+	}
 	return t.b.Commit(pebble.Sync)
 }
 
 // A nil value detaches a subtree or file. The returned identity is owned by cleanup.
-func (t *capTxn) change(path string, dir bool, value *capacityNode) (capacityNode, error) {
+func (t *capTxn) change(root, path string, dir bool, value *capacityNode) (capacityNode, error) {
 	var zero capacityNode
 	kind := "F"
 	if dir {
@@ -126,7 +129,7 @@ func (t *capTxn) change(path string, dir bool, value *capacityNode) (capacityNod
 	}
 	parts := strings.Split(path, "/")
 	ancestors := make([]string, 0, len(parts))
-	key := "Mroot"
+	key := root
 	for i, name := range parts {
 		n, ok := t.dirs[key]
 		if !ok {
@@ -139,7 +142,7 @@ func (t *capTxn) change(path string, dir bool, value *capacityNode) (capacityNod
 				if value == nil {
 					return zero, nil
 				}
-				if key == "Mroot" {
+				if i == 0 {
 					return zero, errCapacityCorrupt
 				}
 				t.next++
@@ -157,26 +160,7 @@ func (t *capTxn) change(path string, dir bool, value *capacityNode) (capacityNod
 	old, ok := t.dirs[key]
 	if !ok {
 		var e error
-		if t.scan != nil {
-			// SDK paths sort by full name. Type changes and nested groups can move backwards.
-			it := t.scan
-			if !it.Valid() || string(it.Key()) > key || !strings.HasPrefix(string(it.Key()), key[:10]) {
-				it.SeekGE([]byte(key))
-			} else {
-				for steps := 0; it.Valid() && string(it.Key()) < key; steps++ {
-					if steps == 8 {
-						it.SeekGE([]byte(key))
-						break
-					}
-					it.Next()
-				}
-			}
-			if e = it.Error(); e == nil && it.Valid() && string(it.Key()) == key {
-				old, e = decodeCapacityNode(key, it.Value())
-			}
-		} else {
-			old, e = capNode(t.b, key)
-		}
+		old, e = capNode(t.b, key)
 		if e != nil {
 			return zero, e
 		}

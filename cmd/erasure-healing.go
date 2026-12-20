@@ -648,11 +648,6 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 
 	defer er.deleteAll(context.Background(), minioMetaTmpBucket, tmpID)
 
-	ctx, finishUsage, usageErr := beginUsage(ctx, bucket, false, object)
-	if usageErr != nil {
-		return result, usageErr
-	}
-	defer finishUsage()
 	// Rename from tmp location to the actual location.
 	for i, disk := range outDatedDisks {
 		if disk == OfflineDisk {

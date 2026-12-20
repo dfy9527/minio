@@ -1459,11 +1459,6 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 	}()
 
 	// Rename the multipart object to final location.
-	ctx, finishUsage, usageErr := beginUsage(ctx, bucket, false, object)
-	if usageErr != nil {
-		return oi, usageErr
-	}
-	defer finishUsage()
 	doneCap, capErr := beginCapPut(bucket, object, fi.Metadata, opts, &oi, &err)
 	if capErr != nil {
 		return ObjectInfo{}, capErr

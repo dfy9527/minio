@@ -62,6 +62,7 @@ const (
 // ObjectOptions represents object options for ObjectLayer object operations
 type ObjectOptions struct {
 	capacityExpectedID   string
+	capacityStrict       bool // recovery must not auto-delete or mask quorum failures
 	ServerSideEncryption encrypt.ServerSide
 	VersionSuspended     bool      // indicates if the bucket was previously versioned but is currently suspended.
 	Versioned            bool      // indicates if the bucket is versioned

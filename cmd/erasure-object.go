@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/klauspost/readahead"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7/pkg/tags"
@@ -196,11 +197,6 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 		return oi, capErr
 	}
 	defer doneCap()
-	ctx, finishUsage, usageErr := beginUsage(ctx, dstBucket, false, dstObject)
-	if usageErr != nil {
-		return oi, usageErr
-	}
-	defer finishUsage()
 	if _, err = writeUniqueFileInfo(ctx, onlineDisks, "", srcBucket, srcObject, metaArr, writeQuorum); err != nil {
 		return oi, toObjectErr(err, srcBucket, srcObject)
 	}
@@ -499,6 +495,23 @@ func (er erasureObjects) deleteIfDangling(ctx context.Context, bucket, object st
 		// can be deleted safely, in such a scenario return ReadQuorum error.
 		return FileInfo{}, errErasureReadQuorum
 	}
+	// Reads may arrive here while already holding order. Defer opportunistic
+	// cleanup on contention instead of re-entering it. A pending delete only
+	// removes the index entry after recovery confirms absence.
+	if c := capacityFor(bucket); c != nil {
+		if !c.order.TryLock() {
+			return FileInfo{}, errErasureReadQuorum
+		}
+		defer c.finishCommit()
+		if !c.canWrite(bucket) {
+			return FileInfo{}, errCapacityCorrupt
+		}
+		if e := c.logObjects(bucket, c.seq, []string{decodeDirObject(object)}, uuid.Nil, nil, 0); e != nil {
+			return FileInfo{}, e
+		}
+		c.seq++
+		c.dirty = true
+	}
 	tags := make(map[string]string, 16)
 	tags["set"] = strconv.Itoa(er.setIndex)
 	tags["pool"] = strconv.Itoa(er.poolIndex)
@@ -541,11 +554,6 @@ func (er erasureObjects) deleteIfDangling(ctx context.Context, bucket, object st
 		tags["caller"] = fmt.Sprintf("%s:%d", file, line)
 	}
 
-	ctx, finishUsage, usageErr := beginUsage(ctx, bucket, false, object)
-	if usageErr != nil {
-		return FileInfo{}, usageErr
-	}
-	defer finishUsage()
 	defer auditDanglingObjectDeletion(ctx, bucket, object, m.VersionID, tags)
 
 	fi := FileInfo{
@@ -926,6 +934,9 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 	}
 
 	if err != nil {
+		if opts.capacityStrict {
+			return fi, nil, nil, toObjectErr(err, bucket, object)
+		}
 		// We can only look for dangling if we received all the responses, if we did
 		// not we simply ignore it, since we can't tell for sure if its dangling object.
 		if totalResp == er.setDriveCount && shouldCheckForDangling(err, errs, bucket) {
@@ -1575,11 +1586,6 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 		defer lk.Unlock(lkctx)
 	}
 
-	ctx, finishUsage, usageErr := beginUsage(ctx, bucket, false, object)
-	if usageErr != nil {
-		return ObjectInfo{}, usageErr
-	}
-	defer finishUsage()
 	doneCap, capErr := beginCapPut(bucket, object, userDefined, opts, &objInfo, &err)
 	if capErr != nil {
 		return ObjectInfo{}, capErr
@@ -1649,11 +1655,6 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 }
 
 func (er erasureObjects) deleteObjectVersion(ctx context.Context, bucket, object string, fi FileInfo, forceDelMarker bool) error {
-	ctx, finishUsage, usageErr := beginUsage(ctx, bucket, false, object)
-	if usageErr != nil {
-		return usageErr
-	}
-	defer finishUsage()
 	disks := er.getDisks()
 	// Assume (N/2 + 1) quorum for Delete()
 	// this is a theoretical assumption such that
@@ -1680,23 +1681,6 @@ func (er erasureObjects) deleteObjectVersion(ctx context.Context, bucket, object
 // into smaller bulks if some object names are found to be duplicated in the delete list, splitting
 // into smaller bulks will avoid holding twice the write lock of the duplicated object names.
 func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions) ([]DeletedObject, []error) {
-	if activeUsage.Load() != nil && capacityFor(bucket) == nil && !isMinioMetaBucketName(bucket) {
-		keys := make([]string, len(objects))
-		for i, o := range objects {
-			keys[i] = o.ObjectName
-		}
-		var finishUsage func()
-		var e error
-		ctx, finishUsage, e = beginUsage(ctx, bucket, false, keys...)
-		if e != nil {
-			failures := make([]error, len(objects))
-			for i := range failures {
-				failures[i] = e
-			}
-			return make([]DeletedObject, len(objects)), failures
-		}
-		defer finishUsage()
-	}
 	if !opts.NoAuditLog {
 		for _, obj := range objects {
 			auditObjectErasureSet(ctx, "DeleteObjects", obj.ObjectName, &er)
@@ -1900,11 +1884,6 @@ func (er erasureObjects) commitRenameDataDir(ctx context.Context, bucket, object
 }
 
 func (er erasureObjects) deletePrefix(ctx context.Context, bucket, prefix string) error {
-	ctx, finishUsage, usageErr := beginUsage(ctx, bucket, true, prefix)
-	if usageErr != nil {
-		return usageErr
-	}
-	defer finishUsage()
 	disks := er.getDisks()
 	// Assume (N/2 + 1) quorum for Delete()
 	// this is a theoretical assumption such that
