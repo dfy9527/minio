@@ -32,7 +32,7 @@ curl -f http://127.0.0.1:9000/minio/health/ready
 
 目录容量使用共享对象存储中的统计快照与 WAL，不再依赖本地 Pebble。新建桶自动建立基线；已有桶使用 --dir-usage-init 初始化，初始化期间暂停对应桶写入。多池接入已迁移，分布式部署仍需独立集成验证。
 
-升级前必须让旧版本完成本地容量任务，再移除 MINIO_CAPACITY_PATH 和 MINIO_CAPACITY_BUCKET；新版发现这些设置会拒绝启动，避免静默遗失旧任务。不要在两套实现之间直接复用未完成任务。
+无需配置 MINIO_CAPACITY_PATH 或 MINIO_CAPACITY_BUCKET，不执行本地 Pebble 路径映射或旧版本升级检查；遗留的这两个环境变量不会影响启动。
 
 使用 DataUsageInfo 管理权限和 SigV4 签名调用 POST /minio/admin/v3/directory-usage。请求可为单个对象或数组，例如：
 

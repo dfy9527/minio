@@ -940,10 +940,6 @@ func serverMain(ctx *cli.Context) {
 	}
 
 	var newObject ObjectLayer
-	// Local-index task state cannot be silently discarded during this upgrade.
-	if os.Getenv("MINIO_CAPACITY_PATH") != "" || os.Getenv("MINIO_CAPACITY_BUCKET") != "" {
-		logger.Fatal(errors.New("MINIO_CAPACITY_PATH and MINIO_CAPACITY_BUCKET are no longer supported; finish legacy local deletion tasks before upgrading, then remove these settings"), "Unable to initialize shared directory usage")
-	}
 	enableUsage.Store(true)
 	bootstrapTrace("newObjectLayer", func() {
 		var err error
