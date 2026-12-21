@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/minio/pkg/v3/policy"
@@ -332,6 +331,8 @@ func (s *usageSystem) cleanupShard(ctx context.Context, bucket string, j capTask
 	return keys, nil
 }
 
+const cleanupBatchSize = 128
+
 // Replaying a timestamp-bounded root after a crash is safe. The object layer
 // revalidates Token under the mutation gate before every physical deletion.
 func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error {
@@ -377,10 +378,8 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 		if i < 0 {
 			return errCapacityCorrupt
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(2 * time.Millisecond):
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		kept, err := s.api.DeleteObject(ctx, bucket, key, ObjectOptions{cleanupToken: j.Token, cleanupBefore: j.Cutoff})
 		if err == nil && kept.Name != "" {
@@ -391,11 +390,18 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 		}
 		return err
 	}
+	// Keep deletion ordered: a failed batch can safely replay from its last
+	// durable cursor. Reconcile retained new objects before publishing progress.
+	pending := 0
 	checkpoint := func() error {
 		if err := reconcile(); err != nil {
 			return err
 		}
-		return s.checkpointDelete(ctx, bucket, j)
+		if err := s.checkpointDelete(ctx, bucket, j); err != nil {
+			return err
+		}
+		pending = 0
+		return nil
 	}
 	for j.Cleaned < j.Total {
 		root, err := plan.pathAt(j, j.Cleaned)
@@ -405,16 +411,14 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 		if j.Marker != "" && (!strings.HasSuffix(root, "/") || !strings.HasPrefix(j.Marker, root)) {
 			return errCapacityCorrupt
 		}
-		batch := 0
 		if strings.HasSuffix(root, "/") {
 			if e = s.walkFrom(ctx, bucket, root, j.Marker, func(o ObjectInfo) error {
 				if err := remove(o.Name); err != nil {
 					return err
 				}
 				j.Marker = o.Name
-				batch++
-				if batch >= 512 {
-					batch = 0
+				pending++
+				if pending >= cleanupBatchSize {
 					return checkpoint()
 				}
 				return nil
@@ -427,8 +431,11 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 		}
 		j.Cleaned++
 		j.Marker = ""
-		if e = checkpoint(); e != nil {
-			return e
+		pending++
+		if pending >= cleanupBatchSize || j.Cleaned == j.Total {
+			if e = checkpoint(); e != nil {
+				return e
+			}
 		}
 	}
 	// A fixed shard order makes verification progress stable across manifest
@@ -442,7 +449,7 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 			if err = remove(key); err != nil {
 				return err
 			}
-			if len(retained) >= 512 {
+			if len(retained) >= cleanupBatchSize {
 				if err = reconcile(); err != nil {
 					return err
 				}
@@ -609,6 +616,10 @@ func (a adminAPIHandlers) CapacityDeleteHandler(w http.ResponseWriter, r *http.R
 	}
 	if err != nil {
 		fail(err)
+		return
+	}
+	if len(req.Keys) > 0 {
+		writeSuccessResponseJSON(w, []byte(`"success"`))
 		return
 	}
 	data, err := json.Marshal(struct {

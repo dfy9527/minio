@@ -19,6 +19,8 @@ type cleanupTestStore struct {
 	retained map[string]ObjectInfo
 	walkKeys []string
 	markers  []string
+	token    string
+	cutoff   int64
 }
 
 func (f *cleanupTestStore) Walk(ctx context.Context, bucket, prefix string, out chan<- itemOrErr[ObjectInfo], opts WalkOptions) error {
@@ -45,6 +47,9 @@ func (f *cleanupTestStore) Walk(ctx context.Context, bucket, prefix string, out 
 func (f *cleanupTestStore) DeleteObject(ctx context.Context, bucket, key string, opts ObjectOptions) (ObjectInfo, error) {
 	if bucket != f.bucket {
 		return f.ObjectLayer.DeleteObject(ctx, bucket, key, opts)
+	}
+	if f.token != "" && (opts.cleanupToken != f.token || opts.cleanupBefore != f.cutoff) {
+		return ObjectInfo{}, errors.New("missing cleanup boundary protection")
 	}
 	f.calls[key]++
 	if key == f.fail {
@@ -75,13 +80,17 @@ func TestCapacityCleanupResume(t *testing.T) {
 	if err = api.MakeBucket(ctx, bucket, MakeBucketOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	store := &cleanupTestStore{ObjectLayer: api, bucket: bucket, fail: "b", calls: map[string]int{}, retained: map[string]ObjectInfo{"c": {Name: "c", Size: 3, ModTime: time.Now(), capacityTime: "100"}}}
+	store := &cleanupTestStore{ObjectLayer: api, bucket: bucket, fail: "b", calls: map[string]int{}, retained: map[string]ObjectInfo{
+		"a": {Name: "a", Size: 3, ModTime: time.Now(), capacityTime: "100"},
+		"c": {Name: "c", Size: 3, ModTime: time.Now(), capacityTime: "100"},
+	}}
 	s := newUsageSystem(store)
 	if err = s.initialize(ctx, bucket, false); err != nil {
 		t.Fatal(err)
 	}
 	keys := []string{"a", "b", "c"}
 	j := capTask{ID: mustGetUUID(), Token: mustGetUUID(), State: "cleaning", External: true, Total: 3, Applied: 3, Cutoff: 100}
+	store.token, store.cutoff = j.Token, j.Cutoff
 	_, j.Digest, _ = normalizeDeleteKeys(keys)
 	tx, err := s.open(ctx, bucket)
 	if err != nil {
@@ -102,8 +111,8 @@ func TestCapacityCleanupResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if durable.Cleaned != 1 {
-		t.Fatalf("lost root checkpoint: %+v", durable)
+	if durable.Cleaned != 0 {
+		t.Fatalf("failed batch advanced durable cursor: %+v", durable)
 	}
 	store.fail = ""
 	// A fresh process must use persisted progress, not an in-memory cursor.
@@ -111,8 +120,10 @@ func TestCapacityCleanupResume(t *testing.T) {
 	if err = resumed.cleanDelete(ctx, bucket, j.ID); err != nil {
 		t.Fatal(err)
 	}
-	if store.calls["a"] != 1 {
-		t.Fatalf("completed root replayed: %v", store.calls)
+	// The retained key is visited once in the failed batch, replayed after
+	// restart, then checked again by retained-object verification.
+	if store.calls["a"] != 3 {
+		t.Fatalf("uncommitted root not replayed: %v", store.calls)
 	}
 	done, err := resumed.deleteTask(ctx, bucket, j.ID)
 	if err != nil {
@@ -129,7 +140,7 @@ func TestCapacityCleanupResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if value.Count != 1 || value.Bytes != 3 {
+	if value.Count != 2 || value.Bytes != 6 {
 		t.Fatalf("retained new object lost: %+v", value)
 	}
 	if err = resumed.cleanDelete(ctx, bucket, j.ID); err != nil {
@@ -163,7 +174,10 @@ func TestCapacityCleanupChunkBoundary(t *testing.T) {
 	for i := range keys {
 		keys[i] = fmt.Sprintf("k/%05d", i)
 	}
-	j := capTask{ID: mustGetUUID(), Token: mustGetUUID(), State: "cleaning", External: true, Total: len(keys), Applied: len(keys), Cleaned: deletePathChunk - 1, Cutoff: 100}
+	start := deletePathChunk - cleanupBatchSize - 1
+	j := capTask{ID: mustGetUUID(), Token: mustGetUUID(), State: "cleaning", External: true, Total: len(keys), Applied: len(keys), Cleaned: start, Cutoff: 100}
+	store.token, store.cutoff = j.Token, j.Cutoff
+	store.fail = keys[deletePathChunk]
 	_, j.Digest, _ = normalizeDeleteKeys(keys)
 	tx, err := s.open(ctx, bucket)
 	if err != nil {
@@ -181,16 +195,35 @@ func TestCapacityCleanupChunkBoundary(t *testing.T) {
 	if err = tx.publish(); err != nil {
 		t.Fatal(err)
 	}
+	if err = newUsageSystem(store).cleanDelete(ctx, bucket, j.ID); err == nil {
+		t.Fatal("expected interruption across path chunk boundary")
+	}
+	durable, err := s.deleteTask(ctx, bucket, j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if durable.Cleaned != start+cleanupBatchSize {
+		t.Fatalf("wrong batch checkpoint: %+v", durable)
+	}
+	store.fail = ""
 	if err = newUsageSystem(store).cleanDelete(ctx, bucket, j.ID); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range keys[deletePathChunk-1:] {
+	for _, key := range keys[start : start+cleanupBatchSize] {
+		if store.calls[key] != 1 {
+			t.Fatalf("committed batch replayed: %s (%d)", key, store.calls[key])
+		}
+	}
+	if store.calls[keys[deletePathChunk-1]] != 2 {
+		t.Fatal("uncommitted tail was not replayed")
+	}
+	for _, key := range keys[start:] {
 		if store.calls[key] == 0 {
 			t.Fatalf("chunk root not cleaned: %s", key)
 		}
 	}
 	for key := range store.calls {
-		if strings.Compare(key, keys[deletePathChunk-1]) < 0 {
+		if strings.Compare(key, keys[start]) < 0 {
 			t.Fatalf("completed chunk replayed: %s", key)
 		}
 	}
