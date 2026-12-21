@@ -59,9 +59,26 @@ func (api objectAPIHandlers) PutBucketVersioningHandler(w http.ResponseWriter, r
 		return
 	}
 
-	if capacityFor(bucket) != nil {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrNotImplemented), r.URL)
-		return
+	// Keep deletion semantics unversioned until every accepted task is done.
+	if usage := activeUsage.Load(); usage != nil {
+		locked, release, err := usage.exclusive(ctx, bucket)
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		defer release()
+		ctx = locked
+		t, err := usage.open(ctx, bucket)
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		for _, task := range t.manifest.DeleteTasks {
+			if task.State != "done" {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrNotImplemented), r.URL)
+				return
+			}
+		}
 	}
 	v, err := versioning.ParseConfig(io.LimitReader(r.Body, maxBucketVersioningConfigSize))
 	if err != nil {

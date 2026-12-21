@@ -453,6 +453,7 @@ const (
 	ErrCTRKeyNotFound
 	ErrCTRIVNotFound
 
+	ErrDirectoryFrozen
 	apiErrCodeEnd // This is used only for the testing code
 )
 
@@ -1112,8 +1113,8 @@ var errorCodes = errorCodeMap{
 		Description:    "The SM4-CTR decryption key is not configured. Set MINIO_AES_CTR_SECRET_KEY environment variable (32 hex chars / 16 bytes).",
 		HTTPStatusCode: http.StatusInternalServerError,
 	},
-		ErrCTRIVNotFound: {
-	Code:           "XMinioCTRIVNotFound",
+	ErrCTRIVNotFound: {
+		Code:           "XMinioCTRIVNotFound",
 		Description:    "The SM4-CTR decryption IV is not configured. Set MINIO_AES_CTR_SECRET_IV environment variable (32 hex chars / 16 bytes).",
 		HTTPStatusCode: http.StatusInternalServerError,
 	},
@@ -1741,6 +1742,7 @@ var errorCodes = errorCodeMap{
 		Description:    "The SelectRequest entity is missing a required parameter. Check the service documentation and try again.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
+	ErrDirectoryFrozen: {Code: "DirectoryDeletionInProgress", Description: "This path is being deleted. Retry after cleanup completes.", HTTPStatusCode: http.StatusConflict},
 	ErrObjectSerializationConflict: {
 		Code:           "ObjectSerializationConflict",
 		Description:    "The SelectRequest entity can only contain one of CSV or JSON. Check the service documentation and try again.",
@@ -2162,6 +2164,9 @@ var errorCodes = errorCodeMap{
 // function written to handle all cases where we have known types of
 // errors returned by underlying layers.
 func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
+	if errors.Is(err, errScopeFrozen) {
+		return ErrDirectoryFrozen
+	}
 	if err == nil {
 		return ErrNone
 	}

@@ -1,0 +1,148 @@
+package cmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const deleteQueue = "dir-usage/v1/delete-queue/"
+
+// An immutable ticket precedes staging. Its token identifies only this
+// submission, including attempts that crashed before manifest publication.
+func (s *usageSystem) enqueue(ctx context.Context, bucket string, j capTask) error {
+	name := fmt.Sprintf("%s%s/%s/%s/%d", deleteQueue, bucket, j.ID, j.Token, j.Total)
+	return saveConfig(ctx, s.api, name, []byte("1"))
+}
+
+func (s *usageSystem) reclaim(ctx context.Context, bucket, id, token, name string, total int) error {
+	ctx, release, e := s.lock(ctx, "prepare/"+bucket, false)
+	if e != nil {
+		return e
+	}
+	defer release()
+	t, e := s.open(ctx, bucket)
+	if e != nil {
+		return e
+	}
+	if t.manifest.DeleteTasks[id].Token == token {
+		return nil
+	}
+	// Never reclaim an active plan. If the manifest vanished, distinguish
+	// bucket removal from a damaged or temporarily unavailable snapshot.
+	if t.manifest.Generation == "" {
+		_, err := s.api.GetBucketInfo(ctx, bucket, BucketOptions{})
+		if err == nil {
+			return errCapacityCorrupt
+		}
+		if !isErrBucketNotFound(err) {
+			return err
+		}
+	}
+	j := capTask{Token: token}
+	for start := 0; start < total; start += deletePathChunk {
+		if err := deleteConfig(ctx, s.api, j.chunkPath(t.base, start)); err != nil && !errors.Is(err, errConfigNotFound) {
+			return err
+		}
+	}
+	return deleteConfig(ctx, s.api, name)
+}
+
+func (s *usageSystem) queueRound(ctx context.Context, clean bool) (bool, error) {
+	var failed error
+	more := false
+	// Enumerate tickets only. Bucket scans are reserved for upgrade recovery.
+	var names []string
+	err := s.walk(ctx, minioMetaBucket, deleteQueue, func(o ObjectInfo) error { names = append(names, o.Name); return nil })
+	if err != nil {
+		return false, err
+	}
+	for _, name := range names {
+		f := strings.Split(strings.TrimPrefix(name, deleteQueue), "/")
+		if len(f) != 4 || !IsValidBucketName(f[0]) || isMinioMetaBucketName(f[0]) || !validDeleteID(f[1]) || !validDeleteID(f[2]) {
+			failed = errCapacityCorrupt
+			continue
+		}
+		total, e := strconv.Atoi(f[3])
+		if e != nil || total <= 0 || total > 1000000 {
+			failed = errCapacityCorrupt
+			continue
+		}
+		b, id, token := f[0], f[1], f[2]
+		t, e := s.open(ctx, b)
+		if e != nil {
+			failed = errors.Join(failed, e)
+			continue
+		}
+		j := t.manifest.DeleteTasks[id]
+		switch {
+		case j.Token != token:
+			if clean {
+				e = s.reclaim(ctx, b, id, token, name, total)
+			}
+		case clean && (j.State == "cleaning" || j.State == "done"):
+			e = s.cleanDelete(ctx, b, id)
+		case !clean && (j.State == "accepted" || j.State == "applying"):
+			var pending bool
+			pending, e = s.applyDelete(ctx, b, id)
+			more = more || pending
+		}
+		failed = errors.Join(failed, e)
+	}
+	return more, failed
+}
+
+func (s *usageSystem) recoverTickets(ctx context.Context) error {
+	buckets, e := s.api.ListBuckets(ctx, BucketOptions{})
+	if e != nil {
+		return e
+	}
+	var failed error
+	for _, b := range buckets {
+		t, e := s.open(ctx, b.Name)
+		if e != nil {
+			failed = errors.Join(failed, e)
+			continue
+		}
+		for _, j := range t.manifest.DeleteTasks {
+			if len(j.Chunks) == 0 {
+				failed = errors.Join(failed, s.enqueue(ctx, b.Name, j))
+			}
+		}
+	}
+	return failed
+}
+
+func (s *usageSystem) queueLoop(ctx context.Context, clean bool) {
+	for ctx.Err() == nil {
+		leader, cancel := globalLeaderLock.GetLock(ctx)
+		interval := 200 * time.Millisecond
+		if clean {
+			interval = 500 * time.Millisecond
+		}
+		var recovery time.Time
+		for leader.Err() == nil {
+			if !clean && time.Now().After(recovery) {
+				e := s.recoverTickets(leader)
+				scannerLogIf(leader, e)
+				recovery = time.Now().Add(time.Hour)
+				if e != nil {
+					recovery = time.Now().Add(time.Minute)
+				}
+			}
+			more, e := s.queueRound(leader, clean)
+			scannerLogIf(leader, e)
+			if more {
+				continue
+			}
+			select {
+			case <-leader.Done():
+			case <-time.After(interval):
+			}
+		}
+		cancel()
+	}
+}

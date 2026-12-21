@@ -1,8 +1,6 @@
 package cmd
 
 import (
-	"bufio"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -10,137 +8,117 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/google/uuid"
 	"github.com/minio/pkg/v3/policy"
 )
 
-func startCapacity(z *erasureServerPools) error {
-	dir, bucket := os.Getenv("MINIO_CAPACITY_PATH"), os.Getenv("MINIO_CAPACITY_BUCKET")
-	if dir == "" && bucket == "" {
-		return nil
+var errCapacityCorrupt = errors.New("invalid shared deletion record")
+var errScopeFrozen = errors.New("directory deletion in progress")
+
+type cleanupContextKey struct{}
+
+// Roots are canonical, sorted and non-overlapping. Only trailing slashes
+// denote subtrees. Token distinguishes task incarnations across bucket reuse.
+type capTask struct {
+	Chunks   []planChunk `json:",omitempty"`
+	Marker   string      `json:",omitempty"`
+	Verified int         `json:",omitempty"`
+
+	Cutoff                  int64
+	ID, Digest, State       string
+	Total, Applied, Cleaned int
+	Bytes, Files            int64
+	Roots                   []string `json:",omitempty"`
+	External                bool     `json:",omitempty"`
+	paths                   []string
+	Token                   string
+}
+
+func (j capTask) roots() []string {
+	if j.External {
+		return j.paths
 	}
-	if globalIsDistErasure || len(z.serverPools) != 1 {
-		return errors.New("capacity requires single node and pool")
+	return j.Roots
+}
+func (j capTask) index(key string) int {
+	roots := j.roots()
+	i := sort.SearchStrings(roots, key)
+	if i < len(roots) && roots[i] == key {
+		return i
 	}
-	s, e := openCapacity(dir, bucket, z)
+	if i > 0 && strings.HasSuffix(roots[i-1], "/") && strings.HasPrefix(key, roots[i-1]) {
+		return i - 1
+	}
+	return -1
+}
+func (j capTask) covers(key string) bool { return j.index(key) >= 0 }
+func (j capTask) overlaps(key string) bool {
+	if j.covers(key) {
+		return true
+	}
+	roots := j.roots()
+	i := sort.SearchStrings(roots, key)
+	return strings.HasSuffix(key, "/") && i < len(roots) && strings.HasPrefix(roots[i], key)
+}
+func (t *usageTxn) boundary(key string) (int64, bool, error) {
+	for _, j := range t.manifest.DeleteTasks {
+		if j.State == "done" {
+			continue
+		}
+		i, e := t.lookup(j, key, false)
+		if e != nil {
+			return 0, false, e
+		}
+		if i >= 0 {
+			return j.Cutoff, i < j.Applied, nil
+		}
+	}
+	return 0, false, nil
+}
+func (s *usageSystem) checkScope(ctx context.Context, bucket string, keys []string, prefix bool, token string) error {
+	t, e := s.open(ctx, bucket)
 	if e != nil {
 		return e
 	}
-	capacityCurrent.Store(s)
-	s.start(GlobalContext)
-	return nil
-}
-func stopCapacity(z *erasureServerPools) {
-	s := capacityCurrent.Load()
-	if s != nil && s.api == z && capacityCurrent.CompareAndSwap(s, nil) {
-		s.cancel()
-		s.workers.Wait()
-		scannerLogIf(context.Background(), s.db.Close())
-	}
-}
-func (s *capacityStore) queryBatch(ctx context.Context, queries []dirUsageQuery) ([]dirUsageResult, usageManifest, error) {
-	if !s.ready.Load() {
-		return nil, usageManifest{}, errCapacityCorrupt
-	}
-	snap := s.db.NewSnapshot()
-	defer snap.Close()
-	var manifest usageManifest
-	stamp, e := capRead(snap, "Mupdated")
-	if e != nil {
-		return nil, manifest, e
-	}
-	manifest.Generation = string(stamp)
-	manifest.UpdatedAt, e = time.Parse(time.RFC3339Nano, string(stamp))
-	if e != nil {
-		return nil, manifest, e
-	}
-	seen := map[string]dirUsageItem{}
-	out := make([]dirUsageResult, len(queries))
-	for i, q := range queries {
-		root := s.roots[q.Bucket]
-		n, err := capNode(snap, root)
-		if err != nil {
-			return nil, manifest, err
+	for _, key := range keys {
+		if prefix && !strings.HasSuffix(key, "/") {
+			key += "/"
 		}
-		if root == "" || n.id == 0 {
-			out[i] = dirUsageResult{Bucket: q.Bucket, Status: "uninitialized"}
-			continue
-		}
-		items := make([]dirUsageItem, len(queries[i].Prefixes))
-		for j, p := range queries[i].Prefixes {
-			if err := ctx.Err(); err != nil {
-				return nil, manifest, err
-			}
-			if p != "" && !strings.HasSuffix(p, "/") {
-				p += "/"
-			}
-			if item, ok := seen[q.Bucket+"/"+p]; ok {
-				items[j] = item
+		allowed := false
+		for _, j := range t.manifest.DeleteTasks {
+			if j.State != "cleaning" || token == "" || token != j.Token {
 				continue
 			}
-			n, e := capDir(snap, root, p)
-			if e != nil {
-				return nil, manifest, e
+			i, err := t.lookup(j, key, false)
+			if err != nil {
+				return err
 			}
-			items[j] = dirUsageItem{p, n.size, n.count}
-			seen[q.Bucket+"/"+p] = items[j]
+			allowed = i >= 0
 		}
-		out[i] = dirUsageResult{q.Bucket, "ready", items}
+		if !allowed {
+			return errScopeFrozen
+		}
 	}
-	return out, manifest, nil
+	return nil
 }
 
-// Retain the previous digest format for retries after an upgrade.
-type deleteReceipt struct {
-	Digest string
-	Multi  bool
-}
-type capTarget struct {
-	Bucket, Path string
-	Dir          uint64
-	Write        uuid.UUID
-}
-
-func manifestDigest(list []string, bucket string, multi bool) string {
-	h := sha256.New()
-	for _, k := range list {
-		if !multi {
-			k = strings.TrimPrefix(k, bucket+"/")
-		}
-		io.WriteString(h, capNumber(uint64(len(k)))+k)
+func normalizeDeleteKeys(keys []string) ([]string, string, error) {
+	if len(keys) == 0 || len(keys) > 1000000 {
+		return nil, "", errInvalidArgument
 	}
-	return fmt.Sprintf("%x", h.Sum(nil))
-}
-func (s *capacityStore) submitPaths(id string, keys []string) error {
-	if _, e := uuid.Parse(id); e != nil || len(id) != 36 || len(keys) == 0 || len(keys) > 1000000 {
-		return errInvalidArgument
-	}
+	keys = append([]string(nil), keys...)
 	sort.Strings(keys)
 	list := keys[:0]
 	prefix := ""
-	lastBucket := ""
 	for _, key := range keys {
-		bucket, path, _ := strings.Cut(key, "/")
-		if s.roots[bucket] == "" || path == "" || path == "/" || len(path) > 1024 || !IsValidObjectName(path) && !IsValidObjectName(strings.TrimSuffix(path, "/")) {
-			return errInvalidArgument
+		if key == "" || key == "/" || len(key) > 1024 || (!IsValidObjectName(key) && !IsValidObjectName(strings.TrimSuffix(key, "/"))) {
+			return nil, "", errInvalidArgument
 		}
-		if bucket != lastBucket {
-			n, e := capNode(s.db, s.roots[bucket])
-			if e != nil {
-				return e
-			}
-			if n.id == 0 {
-				return errInvalidArgument
-			}
-			lastBucket = bucket
-		}
-		if prefix != "" && strings.HasPrefix(key, prefix) || len(list) > 0 && list[len(list)-1] == key {
+		if (prefix != "" && strings.HasPrefix(key, prefix)) || (len(list) > 0 && list[len(list)-1] == key) {
 			continue
 		}
 		if strings.HasSuffix(key, "/") {
@@ -148,187 +126,426 @@ func (s *capacityStore) submitPaths(id string, keys []string) error {
 		}
 		list = append(list, key)
 	}
-	multi := !strings.HasPrefix(list[0], s.bucket+"/") || !strings.HasPrefix(list[len(list)-1], s.bucket+"/")
-	receipt := deleteReceipt{Digest: manifestDigest(list, s.bucket, multi), Multi: multi}
-	s.order.Lock()
-	defer s.finishCommit()
-	if !s.ready.Load() || s.dirty {
-		return errCapacityCorrupt
-	}
-	raw, e := capRead(s.db, "Q"+id)
-	if e != nil {
-		return e
-	}
-	if raw != nil {
-		var prev deleteReceipt
-		if json.Unmarshal(raw, &prev) != nil {
-			return errCapacityCorrupt
-		}
-		if prev != receipt {
-			return errInvalidArgument
-		}
-		return nil
-	}
-	b := s.db.NewBatch()
-	defer b.Close()
-	raw, e = json.Marshal(receipt)
-	if e != nil {
-		return e
-	}
-	if e = b.Set([]byte("Q"+id), raw, nil); e != nil {
-		return e
-	}
-	// The last entry publishes cleanup even when its own path is absent.
-	for i, key := range list {
-		op := "X"
-		if i == len(list)-1 {
-			op = "Z"
-		}
-		if e = b.Set([]byte("W"+capNumber(s.seq)), []byte(op+id+key), nil); e != nil {
-			return e
-		}
-		s.seq++
-	}
-	e = b.Commit(pebble.Sync)
-	s.dirty = e != nil
-	return e
+	raw, _ := json.Marshal(list)
+	return list, fmt.Sprintf("%x", sha256.Sum256(raw)), nil
 }
 
-func (s *capacityStore) applyDelete(t *capTxn, key, v []byte) error {
-	if len(v) <= 37 || len(key) != 9 {
+func validDeleteID(id string) bool {
+	u, err := uuid.Parse(id)
+	return err == nil && u.String() == id
+}
+
+func (s *usageSystem) deleteTask(ctx context.Context, bucket, id string) (capTask, error) {
+	if !validDeleteID(id) {
+		return capTask{}, errInvalidArgument
+	}
+	ctx, release, err := s.lock(ctx, "snapshot/"+bucket, true)
+	if err != nil {
+		return capTask{}, err
+	}
+	defer release()
+	t, err := s.open(ctx, bucket)
+	if err != nil {
+		return capTask{}, err
+	}
+	j, ok := t.manifest.DeleteTasks[id]
+	if !ok {
+		j, err = s.archivedDelete(ctx, bucket, id)
+		if errors.Is(err, errConfigNotFound) {
+			return capTask{}, errInvalidArgument
+		}
+		return j, err
+	}
+	return j, nil
+}
+
+func (s *usageSystem) archivedDelete(ctx context.Context, bucket, id string) (capTask, error) {
+	var j capTask
+	raw, err := readConfig(ctx, s.api, bucketMetaPrefix+"/"+bucket+"/.dir-usage-v1/completed/"+id)
+	if err == nil {
+		err = json.Unmarshal(raw, &j)
+		if err == nil && (j.ID != id || j.State != "done") {
+			err = errCapacityCorrupt
+		}
+	}
+	return j, err
+}
+
+func (s *usageSystem) submitDelete(ctx context.Context, bucket, id string, keys []string) (capTask, error) {
+	var empty capTask
+	if !validDeleteID(id) {
+		return empty, errInvalidArgument
+	}
+	keys, digest, err := normalizeDeleteKeys(keys)
+	if err != nil {
+		return empty, err
+	}
+	// Serialize submissions without stopping writes during path staging.
+	ctx, release, err := s.lock(ctx, "prepare/"+bucket, false)
+	if err != nil {
+		return empty, err
+	}
+	defer release()
+	t, err := s.open(ctx, bucket)
+	if err != nil {
+		return empty, err
+	}
+	if previous, ok := t.manifest.DeleteTasks[id]; ok {
+		if previous.Digest != digest {
+			return empty, errInvalidArgument
+		}
+		return previous, nil
+	}
+	if previous, e := s.archivedDelete(ctx, bucket, id); e == nil {
+		if previous.Digest != digest {
+			return empty, errInvalidArgument
+		}
+		return previous, nil
+	} else if !errors.Is(e, errConfigNotFound) {
+		return empty, e
+	}
+	if globalBucketVersioningSys.Enabled(bucket) || globalBucketVersioningSys.Suspended(bucket) {
+		return empty, errInvalidArgument
+	}
+	// A missing baseline must be initialized separately. Never walk the bucket
+	// or interpret missing statistics as zero during submission.
+	if t.manifest.Generation == "" {
+		return empty, errServerNotInitialized
+	}
+	for _, other := range t.manifest.DeleteTasks {
+		if other.State == "done" {
+			continue
+		}
+		for _, key := range keys {
+			i, e := t.lookup(other, key, true)
+			if e != nil {
+				return empty, e
+			}
+			if i >= 0 {
+				return empty, errScopeFrozen
+			}
+		}
+	}
+	j := capTask{ID: id, Digest: digest, State: "accepted", Token: mustGetUUID(), External: true, Total: len(keys)}
+	before, err := s.api.GetBucketInfo(ctx, bucket, BucketOptions{})
+	if err != nil {
+		return empty, err
+	}
+	if err = s.enqueue(ctx, bucket, j); err != nil {
+		return empty, err
+	}
+	if err = s.stagePaths(ctx, t.base, &j, keys); err != nil {
+		return empty, err
+	}
+	ctx, unlock, err := s.exclusive(ctx, bucket)
+	if err != nil {
+		return empty, err
+	}
+	defer unlock()
+	after, err := s.api.GetBucketInfo(ctx, bucket, BucketOptions{})
+	if err != nil {
+		return empty, err
+	}
+	if !before.Created.Equal(after.Created) || after.Versioning || globalBucketVersioningSys.Suspended(bucket) {
+		return empty, errInvalidArgument
+	}
+	t, err = s.open(ctx, bucket)
+	if err != nil {
+		return empty, err
+	}
+	if t.manifest.Generation == "" {
+		return empty, errServerNotInitialized
+	}
+	// Persist the boundary before publishing the task. An interrupted
+	// submission can advance the clock, but cannot authorize a deletion.
+	if j.Cutoff, err = s.advanceCutoff(ctx, bucket); err != nil {
+		return empty, err
+	}
+	if t.manifest.DeleteTasks == nil {
+		t.manifest.DeleteTasks = map[string]capTask{}
+	}
+	t.manifest.HighWater = j.Cutoff
+	t.manifest.DeleteTasks[id] = j
+	t.metadataChanged = true
+	if err = t.publish(); err != nil {
+		return empty, err
+	}
+	return j, nil
+}
+
+// checkpointDelete only advances durable cleanup progress after deletion and
+// retained-object reconciliation have both succeeded. Replaying an uncommitted
+// batch is safe; skipping reconciliation after a crash is not.
+func (s *usageSystem) checkpointDelete(ctx context.Context, bucket string, progress capTask) error {
+	ctx, release, err := s.lock(ctx, "publish/"+bucket, false)
+	if err != nil {
+		return err
+	}
+	defer release()
+	t, err := s.open(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	current, ok := t.manifest.DeleteTasks[progress.ID]
+	if !ok || current.Token != progress.Token || current.State != "cleaning" {
+		return errScopeFrozen
+	}
+	if progress.Cleaned < current.Cleaned || progress.Cleaned > current.Total || progress.Verified < current.Verified || progress.Verified > 1024 {
 		return errCapacityCorrupt
 	}
-	id := string(v[1:37])
-	bucket, path, _ := strings.Cut(string(v[37:]), "/")
-	if s.roots[bucket] == "" || path == "" {
-		return errCapacityCorrupt
+	current.Cleaned, current.Marker, current.Verified = progress.Cleaned, progress.Marker, progress.Verified
+	t.manifest.DeleteTasks[current.ID] = current
+	t.metadataChanged = true
+	return t.publish()
+}
+
+// cleanupShard pins exactly one current snapshot while copying candidate keys.
+// Never delete or reconcile under the snapshot read lock: reconciliation publishes.
+func (s *usageSystem) cleanupShard(ctx context.Context, bucket string, j capTask, shard string) ([]string, error) {
+	ctx, release, err := s.lock(ctx, "snapshot/"+bucket, true)
+	if err != nil {
+		return nil, err
 	}
-	old, e := t.change(s.roots[bucket], path, strings.HasSuffix(path, "/"), nil)
+	defer release()
+	t, err := s.open(ctx, bucket)
+	if err != nil {
+		return nil, err
+	}
+	if current := t.manifest.DeleteTasks[j.ID]; current.Token != j.Token || current.State != "cleaning" {
+		return nil, errScopeFrozen
+	}
+	files, err := t.part(shard)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	for key := range files {
+		i, err := t.lookup(j, key, false)
+		if err != nil {
+			return nil, err
+		}
+		if i >= 0 {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys, nil
+}
+
+// Replaying a timestamp-bounded root after a crash is safe. The object layer
+// revalidates Token under the mutation gate before every physical deletion.
+func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error {
+	ctx, release, e := s.lock(ctx, "delete/"+bucket+"/"+id, false)
 	if e != nil {
 		return e
 	}
-	if old.id != 0 || old.write != uuid.Nil {
-		raw, e := json.Marshal(capTarget{bucket, path, old.id, old.write})
-		if e != nil {
+	defer release()
+	j, e := s.deleteTask(ctx, bucket, id)
+	if e != nil {
+		return e
+	}
+	if j.State == "done" {
+		return s.archiveDelete(ctx, bucket, id)
+	}
+	if j.State == "accepted" || j.State == "applying" {
+		return nil
+	}
+	if j.Cutoff <= 0 || j.State != "cleaning" || j.Applied != j.Total || !validDeleteID(j.Token) || j.Total <= 0 || j.Cleaned < 0 || j.Cleaned > j.Total || j.Verified < 0 || j.Verified > 1024 {
+		return errCapacityCorrupt
+	}
+	if (len(j.Chunks) == 0 && len(j.roots()) != j.Total) || (len(j.Chunks) > 0 && len(j.Chunks) != (j.Total+deletePathChunk-1)/deletePathChunk) {
+		return errCapacityCorrupt
+	}
+	// Plan chunks are immutable and do not need to pin a mutable usage snapshot.
+	plan := &usageTxn{sys: s, ctx: ctx, base: bucketMetaPrefix + "/" + bucket + "/.dir-usage-v1/"}
+	var retained []string
+	reconcile := func() error {
+		if len(retained) == 0 {
+			return nil
+		}
+		if err := s.refresh(ctx, bucket, []usageRecord{{Bucket: bucket, Keys: retained}}); err != nil {
+			return err
+		}
+		retained = retained[:0]
+		return nil
+	}
+	remove := func(key string) error {
+		i, err := plan.lookup(j, key, false)
+		if err != nil {
+			return err
+		}
+		if i < 0 {
+			return errCapacityCorrupt
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Millisecond):
+		}
+		kept, err := s.api.DeleteObject(ctx, bucket, key, ObjectOptions{cleanupToken: j.Token, cleanupBefore: j.Cutoff})
+		if err == nil && kept.Name != "" {
+			retained = append(retained, key)
+		}
+		if isErrObjectNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	checkpoint := func() error {
+		if err := reconcile(); err != nil {
+			return err
+		}
+		return s.checkpointDelete(ctx, bucket, j)
+	}
+	for j.Cleaned < j.Total {
+		root, err := plan.pathAt(j, j.Cleaned)
+		if err != nil {
+			return err
+		}
+		if j.Marker != "" && (!strings.HasSuffix(root, "/") || !strings.HasPrefix(j.Marker, root)) {
+			return errCapacityCorrupt
+		}
+		batch := 0
+		if strings.HasSuffix(root, "/") {
+			if e = s.walkFrom(ctx, bucket, root, j.Marker, func(o ObjectInfo) error {
+				if err := remove(o.Name); err != nil {
+					return err
+				}
+				j.Marker = o.Name
+				batch++
+				if batch >= 512 {
+					batch = 0
+					return checkpoint()
+				}
+				return nil
+			}); e != nil {
+				return e
+			}
+		}
+		if e = remove(root); e != nil {
 			return e
 		}
-		if e = t.b.Set([]byte("C"+id+string(key[1:])), raw, nil); e != nil {
+		j.Cleaned++
+		j.Marker = ""
+		if e = checkpoint(); e != nil {
 			return e
 		}
 	}
-	if v[0] == 'Z' {
-		return t.b.Set([]byte("R"+id), []byte{1}, nil)
+	// A fixed shard order makes verification progress stable across manifest
+	// generations and map iteration orders. Reopen under a read pin per shard.
+	for j.Verified < 1024 {
+		keys, err := s.cleanupShard(ctx, bucket, j, fmt.Sprintf("f-%03x", j.Verified))
+		if err != nil {
+			return err
+		}
+		for _, key := range keys {
+			if err = remove(key); err != nil {
+				return err
+			}
+			if len(retained) >= 512 {
+				if err = reconcile(); err != nil {
+					return err
+				}
+			}
+		}
+		j.Verified++
+		// Empty shards need no per-shard manifest write, but commit periodically.
+		if len(keys) > 0 || j.Verified%64 == 0 || j.Verified == 1024 {
+			if e = checkpoint(); e != nil {
+				return e
+			}
+		}
 	}
+	if e = reconcile(); e != nil {
+		return e
+	}
+	return s.finishDelete(ctx, bucket, j)
+}
+
+// Purge stale index rows without applying a second delta. Lock the gate only
+// for the final switch so no delayed cleanup can outlive its authorization.
+func (s *usageSystem) finishDelete(ctx context.Context, bucket string, j capTask) error {
+	ctx, release, e := s.lock(ctx, "publish/"+bucket, false)
+	if e != nil {
+		return e
+	}
+	defer release()
+	t, e := s.open(ctx, bucket)
+	if e != nil {
+		return e
+	}
+	if current := t.manifest.DeleteTasks[j.ID]; current.Token != j.Token || current.State != "cleaning" {
+		return errScopeFrozen
+	}
+	for shard := range t.manifest.Parts {
+		part, err := t.part(shard)
+		if err != nil {
+			return err
+		}
+		for key := range part {
+			i, err := t.lookup(j, key, false)
+			if err != nil {
+				return err
+			}
+			if i >= 0 {
+				v := part[key].visibleAfter(j.Cutoff)
+				if v.Count == 0 {
+					delete(part, key)
+				} else {
+					v.Boundary = 0
+					part[key] = v
+				}
+				t.changed[shard] = true
+			}
+		}
+		if !t.changed[shard] {
+			delete(t.loaded, shard)
+		}
+	}
+	j.State = "done"
+	j.Cleaned = j.Total
+	j.Roots = nil
+	j.paths = nil
+	t.manifest.DeleteTasks[j.ID] = j
+	t.metadataChanged = true
+	t.reopen = true
+	return t.publish()
+}
+
+func (s *usageSystem) archiveDelete(ctx context.Context, bucket, id string) error {
+	ctx, release, err := s.lock(ctx, "publish/"+bucket, false)
+	if err != nil {
+		return err
+	}
+	defer release()
+	t, err := s.open(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	j, ok := t.manifest.DeleteTasks[id]
+	if !ok {
+		return nil
+	}
+	if j.State != "done" {
+		return errCapacityCorrupt
+	}
+	raw, err := json.Marshal(j)
+	if err != nil {
+		return err
+	}
+	if err = saveConfig(ctx, s.api, t.base+"completed/"+id, raw); err != nil {
+		return err
+	}
+	delete(t.manifest.DeleteTasks, id)
+	t.metadataChanged = true
+	if err = t.publish(); err != nil {
+		return err
+	}
+
 	return nil
 }
 
-func capFirst(r pebble.Reader, p string, after ...string) (string, error) {
-	lower := p
-	if len(after) > 0 {
-		lower = max(p, after[0])
-	}
-	it, e := r.NewIter(&pebble.IterOptions{LowerBound: []byte(lower)})
-	if e != nil {
-		return "", e
-	}
-	defer it.Close()
-	if it.First() && strings.HasPrefix(string(it.Key()), p) {
-		return string(it.Key()), nil
-	}
-	return "", it.Error()
-}
-
-// Resume by walking only the detached tree. Each removed edge is a durable cursor.
-func (s *capacityStore) clean(ctx context.Context) (bool, error) {
-	// After a failure, try the next ready task before retrying this one.
-	if !s.ready.Load() {
-		return false, nil
-	}
-	ready, e := capFirst(s.db, "R", s.retryAfter)
-	if e == nil && ready == "" && s.retryAfter != "" {
-		ready, e = capFirst(s.db, "R")
-	}
-	s.retryAfter = ""
-	if e != nil || ready == "" {
-		return false, e
-	}
-	s.retryAfter = ready + "\x00"
-	id := ready[1:]
-	k, e := capFirst(s.db, "C"+id)
-	if e != nil {
-		return false, e
-	}
-	b := s.db.NewBatch()
-	defer b.Close()
-	if k == "" {
-		if e = b.Delete([]byte(ready), nil); e != nil {
-			return false, e
-		}
-	} else {
-		if len(k) != 1+len(id)+8 {
-			return false, errCapacityCorrupt
-		}
-		data, e := capRead(s.db, k)
-		if e != nil {
-			return false, e
-		}
-		var target capTarget
-		if json.Unmarshal(data, &target) != nil || target.Path == "" {
-			return false, errCapacityCorrupt
-		}
-		bucket := target.Bucket
-		if bucket == "" {
-			bucket = s.bucket
-		}
-		edge := k
-		for target.Dir != 0 {
-			child, e := capFirst(s.db, "N"+capNumber(target.Dir))
-			if e != nil {
-				return false, e
-			}
-			if child == "" {
-				break
-			}
-			if len(child) < 10 {
-				return false, errCapacityCorrupt
-			}
-			n, e := capNode(s.db, child)
-			if e != nil {
-				return false, e
-			}
-			edge = child
-			target.Path += child[10:]
-			target.Dir = n.id
-			target.Write = n.write
-			if n.id != 0 {
-				target.Path += "/"
-			}
-		}
-		if target.Dir == 0 {
-			// Keep physical cleanup below 500 object attempts/s per worker.
-			select {
-			case <-ctx.Done():
-				return false, ctx.Err()
-			case <-time.After(2 * time.Millisecond):
-			}
-			if target.Write == uuid.Nil || capacityFor(bucket) != s {
-				return false, errCapacityCorrupt
-			}
-			_, e = s.api.DeleteObject(ctx, bucket, target.Path, ObjectOptions{capacityExpectedID: target.Write.String()})
-			if e != nil && !isErrObjectNotFound(e) {
-				return false, e
-			}
-		}
-		if e = b.Delete([]byte(edge), nil); e != nil {
-			return false, e
-		}
-	}
-	if e = b.Commit(pebble.Sync); e != nil {
-		return false, e
-	}
-	s.retryAfter = ""
-	return true, nil
-}
+func (s *usageSystem) deleteLoop(ctx context.Context) { s.queueLoop(ctx, true) }
 
 func (a adminAPIHandlers) CapacityDeleteHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -345,102 +562,63 @@ func (a adminAPIHandlers) CapacityDeleteHandler(w http.ResponseWriter, r *http.R
 		Keys                      []string
 	}
 	fail := func(e error) {
+		if errors.Is(e, errScopeFrozen) {
+			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrDirectoryFrozen), r.URL)
+			return
+		}
 		if errors.Is(e, errCapacityCorrupt) {
-			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL)
+			writeErrorResponseJSON(ctx, w, APIError{Code: "InvalidDeletionTask", Description: "Invalid shared deletion task.", HTTPStatusCode: http.StatusConflict}, r.URL)
 			return
 		}
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, e), r.URL)
 	}
-	body := http.MaxBytesReader(w, r.Body, 128<<20)
-	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))) {
-	case "", "identity":
-	case "gzip":
-		gz, e := gzip.NewReader(body)
-		if e != nil {
-			fail(errInvalidArgument)
-			return
-		}
-		defer gz.Close()
-		body = http.MaxBytesReader(w, gz, 128<<20)
-	default:
-		fail(errInvalidArgument)
-		return
-	}
-	reader := bufio.NewReader(body)
-	first, e := reader.ReadByte()
-	for e == nil && strings.ContainsRune(" \t\r\n", rune(first)) {
-		first, e = reader.ReadByte()
-	}
-	if e != nil || reader.UnreadByte() != nil {
-		fail(errInvalidArgument)
-		return
-	}
-	dec := json.NewDecoder(reader)
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<20))
 	dec.DisallowUnknownFields()
-	type group struct {
-		Bucket string
-		Paths  []string
-	}
-	var groups []group
-	id := r.Header.Get("Idempotency-Key")
-	if first == '[' {
-		if dec.Decode(&groups) != nil {
-			fail(errInvalidArgument)
-			return
-		}
-		if id == "" {
-			id = uuid.NewString()
-		}
-	} else {
-		// Compatibility with previously signed single-bucket requests.
-		if dec.Decode(&req) != nil || id != "" && id != req.RequestID || req.Prefix != "" && !strings.HasSuffix(req.Prefix, "/") {
-			fail(errInvalidArgument)
-			return
-		}
-		id = req.RequestID
-		groups = []group{{req.Bucket, req.Keys}}
-	}
-	s := capacityCurrent.Load()
-	if s == nil || len(groups) == 0 || dec.Decode(new(any)) != io.EOF {
+	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || !IsValidBucketName(req.Bucket) || isMinioMetaBucketName(req.Bucket) {
 		fail(errInvalidArgument)
 		return
 	}
-	count := 0
-
-	checked := map[string]bool{}
-	for _, g := range groups {
-		count += len(g.Paths)
-		if count > 1000000 || len(g.Paths) == 0 || s.roots[g.Bucket] == "" {
+	s := activeUsage.Load()
+	if s == nil {
+		fail(errServerNotInitialized)
+		return
+	}
+	if _, err := api.GetBucketInfo(ctx, req.Bucket, BucketOptions{}); err != nil {
+		fail(err)
+		return
+	}
+	var j capTask
+	var err error
+	if len(req.Keys) == 0 {
+		j, err = s.deleteTask(ctx, req.Bucket, req.RequestID)
+	} else {
+		if req.Prefix != "" && !strings.HasSuffix(req.Prefix, "/") {
 			fail(errInvalidArgument)
 			return
 		}
-		if !checked[g.Bucket] {
-			if globalBucketVersioningSys.Enabled(g.Bucket) || globalBucketVersioningSys.Suspended(g.Bucket) {
+		total := 0
+		for i, key := range req.Keys {
+			total += len(req.Prefix) + len(key)
+			if key == "" || total > 128<<20 {
 				fail(errInvalidArgument)
 				return
 			}
-			checked[g.Bucket] = true
+			req.Keys[i] = req.Prefix + key
 		}
-
+		j, err = s.submitDelete(ctx, req.Bucket, req.RequestID, req.Keys)
 	}
-	keys := make([]string, 0, count)
-	total := 0
-	for _, g := range groups {
-		prefix := g.Bucket + "/" + req.Prefix
-		for _, k := range g.Paths {
-			total += len(req.Prefix) + len(k)
-			if k == "" || total > 128<<20 {
-				fail(errInvalidArgument)
-				return
-			}
-			keys = append(keys, prefix+k)
-		}
-	}
-	e = s.submitPaths(id, keys)
-	if e != nil {
-		fail(e)
+	if err != nil {
+		fail(err)
 		return
 	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	io.WriteString(w, "success")
+	data, err := json.Marshal(struct {
+		ID, Digest, State       string
+		Total, Applied, Cleaned int
+		Bytes, Files            int64
+	}{j.ID, j.Digest, j.State, j.Total, j.Applied, j.Cleaned, j.Bytes, j.Files})
+	if err != nil {
+		fail(err)
+		return
+	}
+	writeSuccessResponseJSON(w, data)
 }

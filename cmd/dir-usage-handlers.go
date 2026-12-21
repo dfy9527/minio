@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/minio/pkg/v3/policy"
 )
@@ -60,11 +59,6 @@ func decodeUsageQueries(body io.Reader) ([]dirUsageQuery, bool, error) {
 	return queries, batch, nil
 }
 
-type usageManifest struct {
-	Generation string
-	UpdatedAt  time.Time
-}
-
 func (a adminAPIHandlers) DirectoryUsageHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	api, _ := validateAdminReq(ctx, w, r, policy.DataUsageInfoAdminAction)
@@ -77,15 +71,48 @@ func (a adminAPIHandlers) DirectoryUsageHandler(w http.ResponseWriter, r *http.R
 		fail(err)
 		return
 	}
-	s := capacityCurrent.Load()
+	s := activeUsage.Load()
 	if s == nil {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrNotImplemented), r.URL)
 		return
 	}
-	out, manifest, err := s.queryBatch(ctx, queries)
-	if err != nil {
-		fail(err)
-		return
+	out := make([]dirUsageResult, len(queries))
+	var manifest usageManifest
+	for i, q := range queries {
+		if _, err := api.GetBucketInfo(ctx, q.Bucket, BucketOptions{}); err != nil {
+			fail(err)
+			return
+		}
+		locked, release, err := s.lock(ctx, "snapshot/"+q.Bucket, true)
+		if err != nil {
+			fail(err)
+			return
+		}
+		t, err := s.open(locked, q.Bucket)
+		if err == nil {
+			manifest = t.manifest
+			out[i] = dirUsageResult{Bucket: q.Bucket, Status: "uninitialized"}
+			if t.manifest.Generation != "" {
+				t.readOnly = true
+				out[i].Status = "ready"
+				for _, p := range q.Prefixes {
+					if p != "" && !strings.HasSuffix(p, "/") {
+						p += "/"
+					}
+					var v usageValue
+					v, err = t.directoryValue(p)
+					if err != nil {
+						break
+					}
+					out[i].Items = append(out[i].Items, dirUsageItem{p, v.Bytes, v.Count})
+				}
+			}
+		}
+		release()
+		if err != nil {
+			fail(err)
+			return
+		}
 	}
 	var response any = out
 	if !batch {
@@ -101,4 +128,20 @@ func (a adminAPIHandlers) DirectoryUsageHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 	writeSuccessResponseJSON(w, data)
+}
+
+func (t *usageTxn) directoryValue(key string) (usageValue, error) {
+	part, err := t.part(usageShard("d", key))
+	if err != nil {
+		return usageValue{}, err
+	}
+	v := part[key]
+	cutoff, applied, err := t.boundary(key)
+	if err != nil {
+		return usageValue{}, err
+	}
+	if applied {
+		v = v.visibleAfter(cutoff)
+	}
+	return v, nil
 }

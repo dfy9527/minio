@@ -192,8 +192,10 @@ func newErasureServerPools(ctx context.Context, endpointServerPools EndpointServ
 		globalLeaderLock = newSharedLock(GlobalContext, z, "leader.lock")
 	})
 
-	if err := startCapacity(z); err != nil {
-		return nil, err
+	if enableUsage.Load() {
+		usage := newUsageSystem(z)
+		go usage.writeLoop(GlobalContext)
+		activeUsage.Store(usage)
 	}
 	// Start self healing after the object initialization
 	// so various tasks will be useful
@@ -660,7 +662,6 @@ func (z *erasureServerPools) getPoolIdx(ctx context.Context, bucket, object stri
 }
 
 func (z *erasureServerPools) Shutdown(ctx context.Context) error {
-	stopCapacity(z)
 	g := errgroup.WithNErrs(len(z.serverPools))
 
 	for index := range z.serverPools {
@@ -856,9 +857,6 @@ func (z *erasureServerPools) NSScanner(ctx context.Context, updates chan<- DataU
 // even if one of the sets fail to create buckets, we proceed all the successful
 // operations.
 func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts MakeBucketOptions) error {
-	if c := capacityFor(bucket); c != nil && (opts.LockEnabled || opts.VersioningEnabled || opts.ForceCreate) {
-		return errInvalidArgument
-	}
 	// Verify if bucket is valid.
 	if !isMinioMetaBucketName(bucket) {
 		if err := s3utils.CheckValidBucketNameStrict(bucket); err != nil {
@@ -878,6 +876,15 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 		}
 	}
 
+	usage := activeUsage.Load()
+	if usage != nil && !isMinioMetaBucketName(bucket) && !opts.ForceCreate {
+		locked, release, err := usage.exclusive(ctx, bucket)
+		if err != nil {
+			return err
+		}
+		defer release()
+		ctx = locked
+	}
 	if err := z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
 		if _, ok := err.(BucketExists); !ok {
 			// Delete created buckets, ignoring errors.
@@ -906,8 +913,8 @@ func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts
 	}
 
 	globalBucketMetadataSys.Set(bucket, meta)
-	if c := capacityFor(bucket); c != nil && !opts.ForceCreate {
-		return c.initBucket(bucket)
+	if usage != nil && !isMinioMetaBucketName(bucket) && !opts.ForceCreate {
+		return usage.baseline(ctx, bucket, true)
 	}
 
 	// Success.
@@ -1015,6 +1022,14 @@ func (z *erasureServerPools) getLatestObjectInfoWithIdx(ctx context.Context, buc
 		}(i, pool)
 	}
 	wg.Wait()
+
+	if opts.capacityReadOnly {
+		for _, res := range results {
+			if res.err != nil && !isErrObjectNotFound(res.err) && !isErrVersionNotFound(res.err) {
+				return ObjectInfo{}, res.zIdx, res.err
+			}
+		}
+	}
 
 	// Sort the objInfos such that we always serve latest
 	// this is a defensive change to handle any duplicate
@@ -1134,11 +1149,7 @@ func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, pr
 }
 
 func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, object string, opts ObjectOptions) (objInfo ObjectInfo, err error) {
-	c := capacityFor(bucket)
-	if opts.capacityExpectedID != "" && c == nil {
-		return objInfo, errCapacityCorrupt
-	}
-	if c != nil && opts.DeletePrefix {
+	if opts.cleanupToken != "" && (opts.DeletePrefix || opts.Versioned || opts.VersionSuspended || opts.VersionID != "" || opts.DataMovement) {
 		return objInfo, errInvalidArgument
 	}
 	if err = checkDelObjArgs(ctx, bucket, object); err != nil {
@@ -1173,27 +1184,15 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		return objInfo, err
 	}
 
-	if c != nil {
-		if opts.Versioned || opts.VersionSuspended || opts.VersionID != "" || pinfo.Err != nil {
+	if opts.cleanupToken != "" {
+		if globalBucketVersioningSys.Enabled(bucket) || globalBucketVersioningSys.Suspended(bucket) {
 			return objInfo, errInvalidArgument
 		}
-		if opts.capacityExpectedID != "" {
-			if globalBucketVersioningSys.Enabled(bucket) || globalBucketVersioningSys.Suspended(bucket) || pinfo.ObjInfo.capacityWriteID == "" {
-				return objInfo, errCapacityCorrupt
+		// Never delete through an unreadable pool when identity cannot be checked.
+		for _, pool := range noReadQuorumPools {
+			if pool.Err != nil {
+				return objInfo, pool.Err
 			}
-			if pinfo.ObjInfo.capacityWriteID != opts.capacityExpectedID {
-				return pinfo.ObjInfo, nil
-			}
-		} else if !opts.DataMovement {
-			done, e := c.prepare(bucket, []string{decodeDirObject(object)}, uuid.Nil)
-			if e != nil {
-				return objInfo, e
-			}
-			defer func() {
-				if e := done([]error{err}, 0); e != nil && err == nil {
-					err = e
-				}
-			}()
 		}
 	}
 	// Delete marker already present we are not going to create new delete markers.
@@ -1219,12 +1218,14 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 	}
 
 	// Delete concurrently in all server pools with read quorum error for unversioned objects.
-	if len(noReadQuorumPools) > 0 && !opts.Versioned && !opts.VersionSuspended {
+	if len(noReadQuorumPools) > 0 && !opts.Versioned && !opts.VersionSuspended && opts.cleanupToken == "" {
 		return z.deleteObjectFromAllPools(ctx, bucket, object, opts, noReadQuorumPools)
 	}
 
+	var retained ObjectInfo
+
 	// All replication requests needs to go to pool with the object.
-	if opts.ReplicationRequest {
+	if opts.ReplicationRequest && opts.cleanupToken == "" {
 		objInfo, err = z.serverPools[pinfo.Index].DeleteObject(ctx, bucket, object, opts)
 		objInfo.Name = decodeDirObject(object)
 		return objInfo, err
@@ -1238,8 +1239,16 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		}
 		if err == nil {
 			objInfo.Name = decodeDirObject(object)
-			return objInfo, nil
+			if opts.cleanupToken != "" && !objInfo.beforeCleanup(opts.cleanupBefore) {
+				retained = objInfo
+			}
+			if opts.cleanupToken == "" {
+				return objInfo, nil
+			}
 		}
+	}
+	if opts.cleanupToken != "" {
+		return retained, nil
 	}
 
 	objInfo.Name = decodeDirObject(object)
@@ -1281,34 +1290,6 @@ func (z *erasureServerPools) deleteObjectFromAllPools(ctx context.Context, bucke
 func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions) ([]DeletedObject, []error) {
 	derrs := make([]error, len(objects))
 	dobjects := make([]DeletedObject, len(objects))
-	// A missing explicit version is a successful S3 no-op. Never debit the
-	// current object for it. Pass only supported keys to the storage layer.
-	if capacityFor(bucket) != nil {
-		var valid []ObjectToDelete
-		for i, o := range objects {
-			if o.VersionID != "" && o.VersionID != nullVersionID {
-				derrs[i] = errInvalidArgument
-				if valid == nil {
-					valid = append(make([]ObjectToDelete, 0, len(objects)), objects[:i]...)
-				}
-			} else if valid != nil {
-				valid = append(valid, o)
-			}
-		}
-		if valid != nil {
-			if len(valid) > 0 {
-				deleted, errs := z.DeleteObjects(ctx, bucket, valid, opts)
-				j := 0
-				for i := range objects {
-					if derrs[i] == nil {
-						dobjects[i], derrs[i] = deleted[j], errs[j]
-						j++
-					}
-				}
-			}
-			return dobjects, derrs
-		}
-	}
 	objSets := set.NewStringSet()
 	for i := range derrs {
 		objects[i].ObjectName = encodeDirObject(objects[i].ObjectName)
@@ -1328,31 +1309,6 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	}
 	ctx = lkctx.Context()
 	defer multiDeleteLock.Unlock(lkctx)
-	if c := capacityFor(bucket); c != nil {
-		paths := make([]string, len(objects))
-		for i, o := range objects {
-			if derrs[i] != nil {
-				continue
-			}
-			paths[i] = decodeDirObject(o.ObjectName)
-		}
-		done, e := c.prepare(bucket, paths, uuid.Nil)
-		if e != nil {
-			for i := range derrs {
-				derrs[i] = e
-			}
-			return dobjects, derrs
-		}
-		defer func() {
-			if e := done(derrs, 0); e != nil {
-				for i := range derrs {
-					if derrs[i] == nil {
-						derrs[i] = e
-					}
-				}
-			}
-		}()
-	}
 
 	dObjectsByPool := make([][]DeletedObject, len(z.serverPools))
 	dErrsByPool := make([][]error, len(z.serverPools))
@@ -2150,9 +2106,6 @@ func (z *erasureServerPools) ClearUploadID(uploadID string) error {
 // even if one of the serverPools fail to delete buckets, we proceed to
 // undo a successful operation.
 func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, opts DeleteBucketOptions) error {
-	if capacityFor(bucket) != nil {
-		return errInvalidArgument
-	}
 	if isMinioMetaBucketName(bucket) {
 		return BucketNameInvalid{Bucket: bucket}
 	}
@@ -2201,6 +2154,21 @@ func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, op
 		opts.Force = true
 	}
 
+	// MakeBucket rollback already holds the usage locks.
+	if usage := activeUsage.Load(); usage != nil && !(opts.NoLock && opts.NoRecreate) {
+		locked, release, e := usage.exclusive(ctx, bucket)
+		if e != nil {
+			return e
+		}
+		defer release()
+		ctx = locked
+		pinned, unpin, e := usage.lock(ctx, "snapshot/"+bucket, false)
+		if e != nil {
+			return e
+		}
+		defer unpin()
+		ctx = pinned
+	}
 	err := z.s3Peer.DeleteBucket(ctx, bucket, opts)
 	if err == nil || isErrBucketNotFound(err) {
 		// If site replication is configured, hold on to deleted bucket state until sites sync

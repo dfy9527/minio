@@ -60,7 +60,7 @@ import (
 
 // ServerFlags - server command specific flags
 var ServerFlags = []cli.Flag{
-	cli.BoolFlag{Name: "dir-usage-init", Usage: "deprecated: ignored; directory usage now requires MINIO_CAPACITY_PATH and MINIO_CAPACITY_BUCKET"},
+	cli.BoolFlag{Name: "dir-usage-init", Usage: "initialize missing directory usage snapshots (pauses writes per bucket)"},
 	cli.StringFlag{
 		Name:   "config",
 		Usage:  "specify server configuration via YAML configuration",
@@ -940,6 +940,11 @@ func serverMain(ctx *cli.Context) {
 	}
 
 	var newObject ObjectLayer
+	// Local-index task state cannot be silently discarded during this upgrade.
+	if os.Getenv("MINIO_CAPACITY_PATH") != "" || os.Getenv("MINIO_CAPACITY_BUCKET") != "" {
+		logger.Fatal(errors.New("MINIO_CAPACITY_PATH and MINIO_CAPACITY_BUCKET are no longer supported; finish legacy local deletion tasks before upgrading, then remove these settings"), "Unable to initialize shared directory usage")
+	}
+	enableUsage.Store(true)
 	bootstrapTrace("newObjectLayer", func() {
 		var err error
 		newObject, err = newObjectLayer(GlobalContext, globalEndpoints)
@@ -1048,6 +1053,14 @@ func serverMain(ctx *cli.Context) {
 			defer t.Stop()
 		}
 
+		if usage := activeUsage.Load(); usage != nil {
+			go usage.run(GlobalContext)
+			go usage.deleteLoop(GlobalContext)
+			go usage.applyLoop(GlobalContext)
+			if ctx.Bool("dir-usage-init") {
+				go usage.initializeAll(GlobalContext)
+			}
+		}
 		// Initialize data scanner.
 		bootstrapTrace("initDataScanner", func() {
 			if v := env.Get("_MINIO_SCANNER", config.EnableOn); v == config.EnableOn {
