@@ -66,6 +66,29 @@ func (a adminAPIHandlers) DirectoryUsageHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 	fail := func(err error) { writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL) }
+	if s := activeUsage.Load(); s != nil && s.index.dir != "" {
+		owner, e := s.owner(ctx)
+		if e != nil {
+			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL)
+			return
+		}
+		if globalIsDistErasure && owner.Node != GetProxyEndpointLocalIndex(globalProxyEndpoints) {
+			if r.Header.Get("X-Minio-Usage-Forwarded") == "" {
+				r.Header.Set("X-Minio-Usage-Forwarded", "1")
+				if proxied, ok := proxyRequestByNodeIndex(ctx, w, r, owner.Node, false); proxied && ok {
+					return
+				}
+			}
+			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL)
+			return
+		}
+		s.index.readers.RLock()
+		defer s.index.readers.RUnlock()
+		if local := s.leader.Load(); local == nil || *local != owner {
+			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL)
+			return
+		}
+	}
 	queries, batch, err := decodeUsageQueries(r.Body)
 	if err != nil {
 		fail(err)
@@ -93,7 +116,7 @@ func (a adminAPIHandlers) DirectoryUsageHandler(w http.ResponseWriter, r *http.R
 			manifest = t.manifest
 			out[i] = dirUsageResult{Bucket: q.Bucket, Status: "uninitialized"}
 			if t.manifest.Generation != "" {
-				t.readOnly = true
+
 				out[i].Status = "ready"
 				for _, p := range q.Prefixes {
 					if p != "" && !strings.HasSuffix(p, "/") {
@@ -131,11 +154,11 @@ func (a adminAPIHandlers) DirectoryUsageHandler(w http.ResponseWriter, r *http.R
 }
 
 func (t *usageTxn) directoryValue(key string) (usageValue, error) {
-	part, err := t.part(usageShard("d", key))
+	v, err := t.get("d" + key)
 	if err != nil {
 		return usageValue{}, err
 	}
-	v := part[key]
+
 	cutoff, applied, err := t.boundary(key)
 	if err != nil {
 		return usageValue{}, err

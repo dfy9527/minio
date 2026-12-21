@@ -117,32 +117,28 @@ func (s *usageSystem) recoverTickets(ctx context.Context) error {
 }
 
 func (s *usageSystem) queueLoop(ctx context.Context, clean bool) {
+	interval := 200 * time.Millisecond
+	if clean {
+		interval = 500 * time.Millisecond
+	}
+	var recovery time.Time
 	for ctx.Err() == nil {
-		leader, cancel := globalLeaderLock.GetLock(ctx)
-		interval := 200 * time.Millisecond
-		if clean {
-			interval = 500 * time.Millisecond
-		}
-		var recovery time.Time
-		for leader.Err() == nil {
-			if !clean && time.Now().After(recovery) {
-				e := s.recoverTickets(leader)
-				scannerLogIf(leader, e)
-				recovery = time.Now().Add(time.Hour)
-				if e != nil {
-					recovery = time.Now().Add(time.Minute)
-				}
-			}
-			more, e := s.queueRound(leader, clean)
-			scannerLogIf(leader, e)
-			if more {
-				continue
-			}
-			select {
-			case <-leader.Done():
-			case <-time.After(interval):
+		if !clean && time.Now().After(recovery) {
+			e := s.recoverTickets(ctx)
+			scannerLogIf(ctx, e)
+			recovery = time.Now().Add(time.Hour)
+			if e != nil {
+				recovery = time.Now().Add(time.Minute)
 			}
 		}
-		cancel()
+		more, e := s.queueRound(ctx, clean)
+		scannerLogIf(ctx, e)
+		if more {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(interval):
+		}
 	}
 }

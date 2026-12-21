@@ -4,23 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
-	"github.com/cespare/xxhash/v2"
 	"golang.org/x/sync/errgroup"
 )
 
-// Only the manifest is overwritten. A reader pins it with the publish lock.
+// Only the manifest is overwritten. Readers hold the snapshot lock.
 // A WAL segment is acknowledged only after all its snapshots are durable.
 type usageManifest struct {
 	HighWater   int64 `json:",omitempty"`
 	Generation  string
 	UpdatedAt   time.Time
-	Parts       map[string]string
+	Parts       map[string]string  `json:",omitempty"` // migration only
+	Index       *capacityHistory   `json:",omitempty"`
 	DeleteTasks map[string]capTask `json:",omitempty"`
 }
+
 type usageValue struct {
 	FreshAt    int64 `json:"freshAt,omitempty"`
 	FreshBytes int64 `json:"freshBytes,omitempty"`
@@ -49,18 +49,20 @@ type usageTxn struct {
 	bucket          string
 	base            string
 	manifest        usageManifest
-	loaded          map[string]usagePart
-	changed         map[string]bool
+	changes         usagePart
+	totals          usagePart
+	local           *bucketIndex
+	original        string
+	staged          int
 	metadataChanged bool
 	reopen          bool
-	readOnly        bool
 }
 
 func (s *usageSystem) open(ctx context.Context, bucket string) (*usageTxn, error) {
-	t := &usageTxn{bucket: bucket, sys: s, ctx: ctx, base: bucketMetaPrefix + "/" + bucket + "/.dir-usage-v1/", loaded: map[string]usagePart{}, changed: map[string]bool{}}
+	t := &usageTxn{bucket: bucket, sys: s, ctx: ctx, base: bucketMetaPrefix + "/" + bucket + "/.dir-usage-v1/", changes: usagePart{}}
 	data, err := readConfig(ctx, s.api, t.base+"manifest")
 	if errors.Is(err, errConfigNotFound) {
-		t.manifest.Parts = map[string]string{}
+		t.manifest.Index = &capacityHistory{}
 		return t, nil
 	}
 	if err != nil {
@@ -69,7 +71,8 @@ func (s *usageSystem) open(ctx context.Context, bucket string) (*usageTxn, error
 	if err = json.Unmarshal(data, &t.manifest); err != nil {
 		return nil, err
 	}
-	if t.manifest.Generation == "" || t.manifest.Parts == nil {
+	t.original = t.manifest.Generation
+	if t.manifest.Generation == "" || (t.manifest.Parts == nil && t.manifest.Index == nil) {
 		return nil, errors.New("invalid directory usage manifest")
 	}
 	for id, j := range t.manifest.DeleteTasks {
@@ -87,58 +90,12 @@ func (s *usageSystem) open(ctx context.Context, bucket string) (*usageTxn, error
 	}
 	return t, nil
 }
-func usageShard(kind, key string) string {
-	return fmt.Sprintf("%s-%03x", kind, xxhash.Sum64String(key)%1024)
-}
-func (t *usageTxn) part(id string) (usagePart, error) {
-	if m := t.loaded[id]; m != nil {
-		return m, nil
-	}
-	m := usagePart{}
-	if path := t.manifest.Parts[id]; path != "" {
-		if t.readOnly {
-			t.sys.cacheMu.Lock()
-			cached := t.sys.cache[t.base+path]
-			t.sys.cacheMu.Unlock()
-			if cached != nil {
-				t.loaded[id] = cached
-				return cached, nil
-			}
-		}
-		data, err := readConfig(t.ctx, t.sys.api, t.base+path)
-		if err != nil {
-			return nil, err
-		}
-		if err = json.Unmarshal(data, &m); err != nil {
-			return nil, err
-		}
-		if m == nil {
-			return nil, errors.New("invalid directory usage shard")
-		}
-		if t.readOnly && len(m) <= 65536 {
-			t.sys.cacheMu.Lock()
-			if len(t.sys.cache) >= 1024 || t.sys.cacheEntries+len(m) > 65536 {
-				clear(t.sys.cache)
-				t.sys.cacheEntries = 0
-			}
-			if _, ok := t.sys.cache[t.base+path]; !ok {
-				t.sys.cache[t.base+path] = m
-				t.sys.cacheEntries += len(m)
-			}
-			t.sys.cacheMu.Unlock()
-		}
-	}
-	t.loaded[id] = m
-	return m, nil
-}
 
 func (t *usageTxn) set(key string, next usageValue) error {
-	id := usageShard("f", key)
-	files, err := t.part(id)
+	old, err := t.get("f" + key)
 	if err != nil {
 		return err
 	}
-	old := files[key]
 	cutoff, applied, e := t.boundary(key)
 	if e != nil {
 		return e
@@ -154,12 +111,7 @@ func (t *usageTxn) set(key string, next usageValue) error {
 	if old == next {
 		return nil
 	}
-	if next.Count == 0 {
-		delete(files, key)
-	} else {
-		files[key] = next
-	}
-	t.changed[id] = true
+	t.changes["f"+key] = next
 	return t.adjust(key, old, next)
 }
 
@@ -170,12 +122,10 @@ func (t *usageTxn) adjust(key string, old, next usageValue) error {
 			continue
 		}
 		dir := key[:i+1]
-		shard := usageShard("d", dir)
-		dirs, e := t.part(shard)
+		v, e := t.get("d" + dir)
 		if e != nil {
 			return e
 		}
-		v := dirs[dir]
 		cutoff, applied, e := t.boundary(dir)
 		if e != nil {
 			return e
@@ -205,75 +155,14 @@ func (t *usageTxn) adjust(key string, old, next usageValue) error {
 		if v.Count < 0 || v.Bytes < 0 || (v.Count == 0 && v.Bytes != 0) {
 			return errors.New("inconsistent directory usage")
 		}
-		if v.Count == 0 {
-			delete(dirs, dir)
-		} else {
-			dirs[dir] = v
+		if t.totals == nil {
+			t.totals = usagePart{}
 		}
-		t.changed[shard] = true
+		t.totals["d"+dir] = v
 	}
 	return nil
 }
 
-func (t *usageTxn) publish() error {
-	if len(t.changed) == 0 && !t.metadataChanged && t.manifest.Generation != "" {
-		return nil
-	}
-	gen := mustGetUUID()
-	var obsolete []string
-	var writes errgroup.Group
-	writes.SetLimit(8)
-	for id := range t.changed {
-		if path := t.manifest.Parts[id]; path != "" {
-			obsolete = append(obsolete, path)
-		}
-		if len(t.loaded[id]) == 0 {
-			delete(t.manifest.Parts, id)
-			continue
-		}
-		path := id + "-" + gen
-		writes.Go(func() error {
-			data, err := json.Marshal(t.loaded[id])
-			if err != nil {
-				return err
-			}
-			return saveConfig(t.ctx, t.sys.api, t.base+path, data)
-		})
-		t.manifest.Parts[id] = path
-	}
-	if err := writes.Wait(); err != nil {
-		return err
-	}
-	t.manifest.Generation = gen
-	t.manifest.UpdatedAt = UTCNow()
-	data, err := json.Marshal(t.manifest)
-	if err != nil {
-		return err
-	}
-	// Writers serialize on publish. Readers pin only the committed snapshot,
-	// so building shards never blocks capacity queries.
-	if t.reopen {
-		gated, unlock, e := t.sys.lock(t.ctx, "gate/"+t.bucket, false)
-		if e != nil {
-			return e
-		}
-		defer unlock()
-		t.ctx = gated
-	}
-	locked, release, err := t.sys.lock(t.ctx, "snapshot/"+t.bucket, false)
-	if err != nil {
-		return err
-	}
-	err = saveConfig(locked, t.sys.api, t.base+"manifest", data)
-	release()
-	if err != nil {
-		return err
-	}
-	for _, path := range obsolete {
-		writes.Go(func() error { scannerLogIf(t.ctx, deleteConfig(t.ctx, t.sys.api, t.base+path)); return nil })
-	}
-	return writes.Wait()
-}
 func visibleUsage(o ObjectInfo) (usageValue, error) {
 	if o.DeleteMarker {
 		return usageValue{}, nil
@@ -287,7 +176,8 @@ func visibleUsage(o ObjectInfo) (usageValue, error) {
 	}
 	return usageValue{Bytes: n, Count: 1}, nil
 }
-func (s *usageSystem) refresh(ctx context.Context, bucket string, records []usageRecord) error {
+
+func (s *usageSystem) refresh(ctx context.Context, bucket string, keys map[string]bool) error {
 	ctx, release, err := s.lock(ctx, "publish/"+bucket, false)
 	if err != nil {
 		return err
@@ -300,28 +190,16 @@ func (s *usageSystem) refresh(ctx context.Context, bucket string, records []usag
 	if t.manifest.Generation == "" {
 		return nil
 	} // No baseline for historical buckets.
-	keys := map[string]bool{}
-	for _, r := range records {
-		for _, k := range r.Keys {
-			keys[k] = true
-			if !r.Prefix {
-				continue
-			}
-			prefix := strings.TrimSuffix(k, "/") + "/"
-			for id := range t.manifest.Parts {
-				if !strings.HasPrefix(id, "f-") {
-					continue
-				}
-				files, e := t.part(id)
-				if e != nil {
-					return e
-				}
-				for name := range files {
-					if strings.HasPrefix(name, prefix) {
-						keys[name] = true
-					}
-				}
-			}
+	prefixes := map[string]bool{}
+	for k, prefix := range keys {
+		if prefix {
+			prefixes[strings.TrimSuffix(k, "/")+"/"] = true
+		}
+	}
+	// Seek directly to invalidated subtrees, preserving literal slashes.
+	for prefix := range prefixes {
+		if err := t.scan("f"+prefix, func(k string, v usageValue) error { keys[k[1:]] = true; return nil }); err != nil {
+			return err
 		}
 	}
 	type result struct {
@@ -386,14 +264,16 @@ func (s *usageSystem) exclusive(ctx context.Context, bucket string) (context.Con
 	}
 	return ctx, func() { unlock(); release() }, nil
 }
+
 func (s *usageSystem) initialize(ctx context.Context, bucket string, empty bool) error {
-	ctx, release, err := s.exclusive(ctx, bucket)
+	ctx, release, err := s.lock(ctx, "publish/"+bucket, false)
 	if err != nil {
 		return err
 	}
 	defer release()
 	return s.baseline(ctx, bucket, empty)
 }
+
 func (s *usageSystem) baseline(ctx context.Context, bucket string, empty bool) error {
 	t, err := s.open(ctx, bucket)
 	if err != nil {
@@ -401,37 +281,29 @@ func (s *usageSystem) baseline(ctx context.Context, bucket string, empty bool) e
 	}
 	if !empty {
 		if t.manifest.Generation != "" {
-			return nil
+			return t.ensure()
 		}
+		// The publish lock keeps WAL replay behind initial enumeration.
+		// Concurrent writes remain logged and reconcile any listing races.
 		err = s.walk(ctx, bucket, "", func(o ObjectInfo) error {
 			v, e := visibleUsage(o)
 			if e != nil {
 				return e
 			}
-			return t.set(o.Name, v)
+			if e = t.set(o.Name, v); e != nil {
+				return e
+			}
+			if len(t.changes)+len(t.totals) >= 4096 {
+				return t.stageRows(true)
+			}
+			return nil
 		})
 		if err != nil {
 			return err
 		}
 	} else {
-		for id := range t.manifest.Parts {
-			t.changed[id] = true
-		}
+		t.manifest = usageManifest{Index: &capacityHistory{}}
 		t.manifest.Generation = ""
 	}
 	return t.publish()
-}
-
-func (s *usageSystem) initializeAll(ctx context.Context) {
-	buckets, err := s.api.ListBuckets(ctx, BucketOptions{})
-	if err != nil {
-		scannerLogIf(ctx, err)
-		return
-	}
-	for _, b := range buckets {
-		if ctx.Err() != nil {
-			return
-		}
-		scannerLogIf(ctx, s.initialize(ctx, b.Name, false))
-	}
 }

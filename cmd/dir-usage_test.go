@@ -2,9 +2,11 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -53,9 +55,9 @@ func TestDirUsageRecovery(t *testing.T) {
 		t.Helper()
 		tx, e := newUsageSystem(api).open(ctx, bucket)
 		check(e)
-		m, e := tx.part(usageShard("d", p))
+		v, e := tx.get("d" + p)
 		check(e)
-		if v := m[p]; v.Bytes != n || v.Count != c {
+		if v.Bytes != n || v.Count != c {
 			t.Fatalf("%q got %+v want %d/%d", p, v, n, c)
 		}
 	}
@@ -98,7 +100,7 @@ func TestDirUsageRecovery(t *testing.T) {
 	verify("a/b/", 5, 1)
 	verify("ab/", 3, 1)
 	// Crash after snapshot publication but before acknowledgment.
-	check(recovered.refresh(ctx, bucket, []usageRecord{{Bucket: bucket, Keys: []string{"a/b/f", "a/b/f"}}}))
+	check(recovered.refresh(ctx, bucket, map[string]bool{"a/b/f": false}))
 	verify("", 8, 3)
 	_, err = api.DeleteObject(ctx, bucket, "a/b/f", ObjectOptions{})
 	check(err)
@@ -166,4 +168,88 @@ func TestDirUsageRecovery(t *testing.T) {
 	check(err)
 	drain()
 	verify("", 5, 1)
+}
+
+type usageCountingStore struct {
+	ObjectLayer
+	stats atomic.Int64
+}
+
+func (s *usageCountingStore) GetObjectInfo(ctx context.Context, bucket, key string, opts ObjectOptions) (ObjectInfo, error) {
+	if bucket == "usage-count" && opts.capacityReadOnly {
+		s.stats.Add(1)
+	}
+	return s.ObjectLayer.GetObjectInfo(ctx, bucket, key, opts)
+}
+
+func TestDirUsageCoalescedRefresh(t *testing.T) {
+	ctx := t.Context()
+	api, roots, err := prepareErasure(ctx, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer removeRoots(roots)
+	defer api.Shutdown(ctx)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const bucket = "usage-count"
+	check(api.MakeBucket(ctx, bucket, MakeBucketOptions{}))
+	store := &usageCountingStore{ObjectLayer: api}
+	s := newUsageSystem(store)
+	check(s.initialize(ctx, bucket, true))
+	put := func(key, data string) {
+		_, e := api.PutObject(ctx, bucket, key, mustGetPutObjReader(t, strings.NewReader(data), int64(len(data)), "", ""), ObjectOptions{})
+		check(e)
+	}
+	put("a/x", "123")
+	keys := make([]string, 1000)
+	for i := range keys {
+		keys[i] = "a/x"
+	}
+	data, e := json.Marshal([]usageRecord{{Bucket: bucket, Keys: keys}})
+	check(e)
+	for _, id := range []string{"first", "second"} {
+		check(saveConfig(ctx, api, usageWAL+id, data))
+	}
+	n, e := s.drain(ctx)
+	check(e)
+	if n != 2 || store.stats.Load() != 1 {
+		t.Fatal(n, store.stats.Load())
+	}
+	first, e := s.open(ctx, bucket)
+	check(e)
+	root := "d"
+	old, e := first.get(root)
+	check(e)
+	if old.Bytes != 3 {
+		t.Fatal(old)
+	}
+	put("a/y", "12")
+	check(s.refresh(ctx, bucket, map[string]bool{"a/y": false}))
+	if old.Bytes != 3 {
+		t.Fatal("mutated pinned snapshot")
+	}
+	second, e := s.open(ctx, bucket)
+	check(e)
+	put("a/y", "123")
+	put("a/x", "12")
+	check(s.refresh(ctx, bucket, map[string]bool{"a/x": false, "a/y": false}))
+	third, e := s.open(ctx, bucket)
+	check(e)
+	if third.manifest.Index.Head == second.manifest.Index.Head {
+		t.Fatal("new generation missing")
+	}
+	put("a/y", "123456")
+	check(newUsageSystem(api).refresh(ctx, bucket, map[string]bool{"a/y": false}))
+	latest, e := s.open(ctx, bucket)
+	check(e)
+	part, e := latest.get(root)
+	check(e)
+	if part.Bytes != 8 || part.Count != 2 {
+		t.Fatal("stale cache", part)
+	}
 }

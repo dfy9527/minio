@@ -21,11 +21,8 @@ type usageSystem struct {
 	wake     chan struct{}
 	planMu   sync.Mutex
 	plans    map[string][]string
-	// Cache immutable directory shards by unique object path. Never share
-	// mutable file maps between a publisher and an API reader.
-	cacheMu      sync.Mutex
-	cache        map[string]usagePart
-	cacheEntries int
+	index    capacityIndex
+	leader   atomic.Pointer[capacityOwner]
 }
 type usageRequest struct {
 	record usageRecord
@@ -44,7 +41,7 @@ type usageRecord struct {
 }
 
 func newUsageSystem(api ObjectLayer) *usageSystem {
-	return &usageSystem{api: api, requests: make(chan usageRequest, 1024), wake: make(chan struct{}, 1), cache: make(map[string]usagePart)}
+	return &usageSystem{api: api, requests: make(chan usageRequest, 1024), wake: make(chan struct{}, 1)}
 }
 func (s *usageSystem) signal() {
 	select {
@@ -222,22 +219,18 @@ func (s *usageSystem) walkFrom(ctx context.Context, bucket, prefix, marker strin
 
 func (s *usageSystem) run(ctx context.Context) {
 	for ctx.Err() == nil {
-		c, cancel := globalLeaderLock.GetLock(ctx)
-		for c.Err() == nil {
-			n, err := s.drain(c)
-			if err != nil {
-				scannerLogIf(c, err)
-			}
-			if n > 0 && err == nil {
-				continue
-			}
-			select {
-			case <-c.Done():
-			case <-s.wake:
-			case <-time.After(500 * time.Millisecond):
-			}
+		n, err := s.drain(ctx)
+		if err != nil {
+			scannerLogIf(ctx, err)
 		}
-		cancel()
+		if n > 0 && err == nil {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+		case <-s.wake:
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 }
 
@@ -256,10 +249,11 @@ func (s *usageSystem) drain(ctx context.Context) (int, error) {
 	if err != nil && err != limit {
 		return 0, err
 	}
-	groups := make(map[string][]usageRecord)
-	ready := make(map[string][]usageRecord)
+	groups := make(map[string]map[string]bool)
+	ready := make(map[string]map[string]bool)
 	var failed error
-	count := 0
+	// Bound the batch by distinct invalidations, not repeated overwrites.
+	count, rawCount := 0, 0
 	for _, name := range names {
 		id := strings.TrimPrefix(name, usageWAL)
 		_, release, e := s.lock(ctx, "batch/"+id, true)
@@ -280,31 +274,47 @@ func (s *usageSystem) drain(ctx context.Context) (int, error) {
 			failed = e
 			continue
 		}
+		buckets := map[string]bool{}
 		for _, r := range records {
-			groups[r.Bucket] = append(groups[r.Bucket], r)
-			count += len(r.Keys)
+			buckets[r.Bucket] = true
+			rawCount += len(r.Keys)
+			keys := groups[r.Bucket]
+			if keys == nil {
+				keys = make(map[string]bool)
+				groups[r.Bucket] = keys
+			}
+			before := len(keys)
+			for _, key := range r.Keys {
+				keys[key] = keys[key] || r.Prefix
+			}
+			count += len(keys) - before
 		}
-		ready[name] = records
-		if count >= 1000 {
+		ready[name] = buckets
+		// Keep segments whole, but bound the work even when one key is very hot.
+		if count >= capacityBatchSize || rawCount >= 4*capacityBatchSize {
 			break
 		}
 	}
-	for bucket, records := range groups {
-		if err = s.refresh(ctx, bucket, records); err != nil {
+	for bucket, keys := range groups {
+		if err = s.refresh(ctx, bucket, keys); err != nil {
 			failed = err
-			for name, batch := range ready {
-				for _, record := range batch {
-					if record.Bucket == bucket {
-						delete(ready, name)
-						break
-					}
+			for name, buckets := range ready {
+				if buckets[bucket] {
+					delete(ready, name)
 				}
 			}
 		}
 	}
-	for name := range ready {
-		if e := deleteConfig(ctx, s.api, name); e != nil && !errors.Is(e, errConfigNotFound) {
-			failed = e
+	if len(ready) > 0 {
+		if e := s.fence(ctx, func(c context.Context) error {
+			for name := range ready {
+				if e := deleteConfig(c, s.api, name); e != nil && !errors.Is(e, errConfigNotFound) {
+					return e
+				}
+			}
+			return nil
+		}); e != nil {
+			return 0, e
 		}
 	}
 	return len(ready), failed

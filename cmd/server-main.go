@@ -60,7 +60,7 @@ import (
 
 // ServerFlags - server command specific flags
 var ServerFlags = []cli.Flag{
-	cli.BoolFlag{Name: "dir-usage-init", Usage: "initialize missing directory usage snapshots (pauses writes per bucket)"},
+	cli.BoolFlag{Name: "dir-usage-init", Usage: "deprecated: directory usage initializes automatically"},
 	cli.StringFlag{
 		Name:   "config",
 		Usage:  "specify server configuration via YAML configuration",
@@ -1050,12 +1050,7 @@ func serverMain(ctx *cli.Context) {
 		}
 
 		if usage := activeUsage.Load(); usage != nil {
-			go usage.run(GlobalContext)
-			go usage.deleteLoop(GlobalContext)
-			go usage.applyLoop(GlobalContext)
-			if ctx.Bool("dir-usage-init") {
-				go usage.initializeAll(GlobalContext)
-			}
+			go usage.lead(GlobalContext)
 		}
 		// Initialize data scanner.
 		bootstrapTrace("initDataScanner", func() {

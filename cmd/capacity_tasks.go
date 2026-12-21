@@ -298,39 +298,6 @@ func (s *usageSystem) checkpointDelete(ctx context.Context, bucket string, progr
 	return t.publish()
 }
 
-// cleanupShard pins exactly one current snapshot while copying candidate keys.
-// Never delete or reconcile under the snapshot read lock: reconciliation publishes.
-func (s *usageSystem) cleanupShard(ctx context.Context, bucket string, j capTask, shard string) ([]string, error) {
-	ctx, release, err := s.lock(ctx, "snapshot/"+bucket, true)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	t, err := s.open(ctx, bucket)
-	if err != nil {
-		return nil, err
-	}
-	if current := t.manifest.DeleteTasks[j.ID]; current.Token != j.Token || current.State != "cleaning" {
-		return nil, errScopeFrozen
-	}
-	files, err := t.part(shard)
-	if err != nil {
-		return nil, err
-	}
-	var keys []string
-	for key := range files {
-		i, err := t.lookup(j, key, false)
-		if err != nil {
-			return nil, err
-		}
-		if i >= 0 {
-			keys = append(keys, key)
-		}
-	}
-	sort.Strings(keys)
-	return keys, nil
-}
-
 const cleanupBatchSize = 128
 
 // Replaying a timestamp-bounded root after a crash is safe. The object layer
@@ -359,15 +326,15 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 	}
 	// Plan chunks are immutable and do not need to pin a mutable usage snapshot.
 	plan := &usageTxn{sys: s, ctx: ctx, base: bucketMetaPrefix + "/" + bucket + "/.dir-usage-v1/"}
-	var retained []string
+	retained := map[string]bool{}
 	reconcile := func() error {
 		if len(retained) == 0 {
 			return nil
 		}
-		if err := s.refresh(ctx, bucket, []usageRecord{{Bucket: bucket, Keys: retained}}); err != nil {
+		if err := s.refresh(ctx, bucket, retained); err != nil {
 			return err
 		}
-		retained = retained[:0]
+		clear(retained)
 		return nil
 	}
 	remove := func(key string) error {
@@ -381,9 +348,14 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		kept, err := s.api.DeleteObject(ctx, bucket, key, ObjectOptions{cleanupToken: j.Token, cleanupBefore: j.Cutoff})
+		var kept ObjectInfo
+		err = s.fence(ctx, func(c context.Context) error {
+			var e error
+			kept, e = s.api.DeleteObject(c, bucket, key, ObjectOptions{cleanupToken: j.Token, cleanupBefore: j.Cutoff})
+			return e
+		})
 		if err == nil && kept.Name != "" {
-			retained = append(retained, key)
+			retained[key] = false
 		}
 		if isErrObjectNotFound(err) {
 			return nil
@@ -438,29 +410,47 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 			}
 		}
 	}
-	// A fixed shard order makes verification progress stable across manifest
-	// generations and map iteration orders. Reopen under a read pin per shard.
-	for j.Verified < 1024 {
-		keys, err := s.cleanupShard(ctx, bucket, j, fmt.Sprintf("f-%03x", j.Verified))
+	// Recheck indexed objects missed by a concurrent listing. Never hold a
+	// snapshot lock across a physical mutation.
+	if j.Verified < 1024 {
+		// Open the committed index under a read pin. Pebble iterators retain
+		// their own view; release the pin before reconciling any retained objects.
+		t, err := func() (*usageTxn, error) {
+			pin, unlock, err := s.lock(ctx, "snapshot/"+bucket, true)
+			if err != nil {
+				return nil, err
+			}
+			defer unlock()
+			t, err := s.open(pin, bucket)
+			if err != nil {
+				return nil, err
+			}
+			if err = t.ensure(); err != nil {
+				return nil, err
+			}
+			t.ctx = ctx
+			return t, nil
+		}()
 		if err != nil {
 			return err
 		}
-		for _, key := range keys {
-			if err = remove(key); err != nil {
+		if err = t.eachTarget(j, func(k string, v usageValue) error {
+			if k[0] != 'f' {
+				return nil
+			}
+			if err := remove(k[1:]); err != nil {
 				return err
 			}
 			if len(retained) >= cleanupBatchSize {
-				if err = reconcile(); err != nil {
-					return err
-				}
+				return reconcile()
 			}
+			return nil
+		}); err != nil {
+			return err
 		}
-		j.Verified++
-		// Empty shards need no per-shard manifest write, but commit periodically.
-		if len(keys) > 0 || j.Verified%64 == 0 || j.Verified == 1024 {
-			if e = checkpoint(); e != nil {
-				return e
-			}
+		j.Verified = 1024
+		if err = checkpoint(); err != nil {
+			return err
 		}
 	}
 	if e = reconcile(); e != nil {
@@ -484,30 +474,16 @@ func (s *usageSystem) finishDelete(ctx context.Context, bucket string, j capTask
 	if current := t.manifest.DeleteTasks[j.ID]; current.Token != j.Token || current.State != "cleaning" {
 		return errScopeFrozen
 	}
-	for shard := range t.manifest.Parts {
-		part, err := t.part(shard)
-		if err != nil {
-			return err
+	if err := t.eachTarget(j, func(k string, old usageValue) error {
+		v := old.visibleAfter(j.Cutoff)
+		v.Boundary = 0
+		t.changes[k] = v
+		if len(t.changes) >= 4096 {
+			return t.stageRows(false)
 		}
-		for key := range part {
-			i, err := t.lookup(j, key, false)
-			if err != nil {
-				return err
-			}
-			if i >= 0 {
-				v := part[key].visibleAfter(j.Cutoff)
-				if v.Count == 0 {
-					delete(part, key)
-				} else {
-					v.Boundary = 0
-					part[key] = v
-				}
-				t.changed[shard] = true
-			}
-		}
-		if !t.changed[shard] {
-			delete(t.loaded, shard)
-		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	j.State = "done"
 	j.Cleaned = j.Total

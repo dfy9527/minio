@@ -8,14 +8,15 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
-
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -121,6 +122,24 @@ func request(ctx context.Context, method, url, body string) ([]byte, error) {
 	return data, nil
 }
 
+// Only the idempotent delete immediately after node loss may retry a
+// transient write-quorum failure. Keep the node down until verification.
+func deleteAfterNodeLoss(ctx context.Context, url string) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	for {
+		_, err := request(ctx, http.MethodDelete, url, "")
+		if err == nil || !strings.Contains(err.Error(), "503 Service Unavailable") || !strings.Contains(err.Error(), "<Code>SlowDownWrite</Code>") {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("write quorum did not recover: %w", err)
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
 func TestClusterRecovery(t *testing.T) {
 	t.Setenv("MINIO_ROOT_PASSWORD", rand.Text())
 	network := "plus-test-" + strings.ToLower(rand.Text())
@@ -173,10 +192,70 @@ func TestClusterRecovery(t *testing.T) {
 		}
 	}
 	verify(urls[1], false)
+	usage := func(url string, want int) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 240*time.Second)
+		defer cancel()
+		var raw []byte
+		var err error
+		for ctx.Err() == nil {
+			raw, err = request(ctx, http.MethodPost, url+"/minio/admin/v3/directory-usage", `{"bucket":"plus-test","prefixes":["","a/b/"]}`)
+			var result struct{ Items []struct{ Count, Size int } }
+			if err == nil && json.Unmarshal(raw, &result) == nil && len(result.Items) == 2 && result.Items[0].Count == want && result.Items[1].Count == want && result.Items[0].Size == 136 && result.Items[1].Size == 136 {
+				return
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		t.Fatalf("capacity did not converge on %s: %s %v", url, raw, err)
+	}
+	for _, url := range urls {
+		usage(url, 16)
+	}
+	// Only the elected consumer opens the on-disk index in a fresh cluster.
+	leader := -1
+	for i, id := range ids {
+		if exec.CommandContext(t.Context(), "docker", "cp", id+":/data/.minio.sys/capacity-pebble-v2/CURRENT", "-").Run() == nil {
+			if leader >= 0 {
+				t.Fatal("multiple initial indexes")
+			}
+			leader = i
+		}
+	}
+	if leader < 0 {
+		t.Fatal("leader index missing")
+	}
 	mutate(2, http.MethodPut, "/a/b/0", "xyz")
-	docker(t, "kill", ids[0])
-	mutate(3, http.MethodDelete, "/a/b/1", "")
-	verify(urls[2], true)
-	docker(t, "start", ids[0])
-	verify(endpoint(t, ids[0], "cluster"), true)
+	docker(t, "kill", ids[leader])
+	if err := deleteAfterNodeLoss(t.Context(), urls[(leader+1)%4]+"/plus-test/a/b/1"); err != nil {
+		t.Fatal(err)
+	}
+	verify(urls[(leader+2)%4], true)
+	usage(urls[(leader+3)%4], 15)
+	docker(t, "start", ids[leader])
+	restarted := endpoint(t, ids[leader], "cluster")
+	verify(restarted, true)
+	usage(restarted, 15)
+}
+
+func TestDeleteAfterNodeLoss(t *testing.T) {
+	for _, code := range []string{"SlowDownWrite", "SlowDownRead"} {
+		t.Run(code, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					fmt.Fprintf(w, "<Error><Code>%s</Code></Error>", code)
+				}
+			}))
+			defer srv.Close()
+			err := deleteAfterNodeLoss(t.Context(), srv.URL+"/bucket/key")
+			if code == "SlowDownWrite" {
+				if err != nil || calls.Load() != 2 {
+					t.Fatal(err, calls.Load())
+				}
+			} else if err == nil || calls.Load() != 1 {
+				t.Fatal("unexpected retry", err)
+			}
+		})
+	}
 }

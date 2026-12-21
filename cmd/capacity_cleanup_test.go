@@ -189,9 +189,7 @@ func TestCapacityCleanupChunkBoundary(t *testing.T) {
 	tx.manifest.DeleteTasks = map[string]capTask{j.ID: j}
 	tx.metadataChanged = true
 	// A stale indexed row in the second chunk must be removed by finishDelete.
-	shard := usageShard("f", keys[deletePathChunk])
-	tx.loaded[shard] = usagePart{keys[deletePathChunk]: {Bytes: 9, Count: 1}}
-	tx.changed[shard] = true
+	tx.changes["f"+keys[deletePathChunk]] = usageValue{Bytes: 9, Count: 1}
 	if err = tx.publish(); err != nil {
 		t.Fatal(err)
 	}
@@ -231,11 +229,11 @@ func TestCapacityCleanupChunkBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	part, err := tx.part(shard)
+	v, err := tx.get("f" + keys[deletePathChunk])
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := part[keys[deletePathChunk]]; ok {
+	if v.Count != 0 {
 		t.Fatal("second chunk stale row survived finishDelete")
 	}
 }

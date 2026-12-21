@@ -152,11 +152,11 @@ func (s *usageSystem) applyDelete(ctx context.Context, bucket, id string) (bool,
 		if strings.HasSuffix(key, "/") {
 			kind = "d"
 		}
-		part, err := t.part(usageShard(kind, key))
+		old, err := t.get(kind + key)
 		if err != nil {
 			return false, err
 		}
-		old := part[key]
+
 		keep := old.visibleAfter(j.Cutoff)
 		if keep.Bytes > old.Bytes || keep.Count > old.Count || keep.Count < 0 || keep.Bytes < 0 {
 			return false, errCapacityCorrupt
@@ -173,7 +173,7 @@ func (s *usageSystem) applyDelete(ctx context.Context, bucket, id string) (bool,
 		} else {
 			err = t.adjust(key, old, keep)
 			if keep.Count != 0 {
-				part[key] = keep
+				t.totals[kind+key] = keep
 			}
 		}
 		if err != nil {
@@ -203,6 +203,7 @@ func (s *usageSystem) cachedPlan(key string) ([]string, bool) {
 	v, ok := s.plans[key]
 	return v, ok
 }
+
 func (s *usageSystem) cachePlan(key string, v []string) {
 	s.planMu.Lock()
 	defer s.planMu.Unlock()
@@ -211,6 +212,7 @@ func (s *usageSystem) cachePlan(key string, v []string) {
 	}
 	s.plans[key] = v
 }
+
 func (t *usageTxn) chunk(j capTask, n int) ([]string, error) {
 	if len(j.Chunks) == 0 {
 		if len(j.roots()) != j.Total {
@@ -236,6 +238,7 @@ func (t *usageTxn) chunk(j capTask, n int) ([]string, error) {
 	t.sys.cachePlan(path, keys)
 	return keys, nil
 }
+
 func (t *usageTxn) pathAt(j capTask, i int) (string, error) {
 	if i < 0 || i >= j.Total {
 		return "", errCapacityCorrupt
