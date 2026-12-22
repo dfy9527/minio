@@ -122,8 +122,8 @@ func request(ctx context.Context, method, url, body string) ([]byte, error) {
 	return data, nil
 }
 
-// Only the idempotent delete immediately after node loss may retry a
-// transient write-quorum failure. Keep the node down until verification.
+// Only readiness probes and the idempotent delete after node loss retry
+// transient write-quorum failures. Normal workload operations stay strict.
 func deleteAfterNodeLoss(ctx context.Context, url string) error {
 	// Allow the in-flight grid calls and distributed locks to detect the
 	// lost node before the surviving nodes can complete the delete.
@@ -140,6 +140,30 @@ func deleteAfterNodeLoss(ctx context.Context, url string) error {
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
+}
+
+// Cluster health can pass before every peer connection used by writes is
+// established. Exercise the same WAL and object commit path as the workload.
+func waitWritable(ctx context.Context, url string) error {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		for {
+			_, err := request(ctx, method, url, "ready")
+			if err == nil {
+				break
+			}
+			if !strings.Contains(err.Error(), "503 Service Unavailable") || !strings.Contains(err.Error(), "<Code>SlowDownWrite</Code>") {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("write readiness did not recover: %w", err)
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+	}
+	return nil
 }
 
 func TestClusterRecovery(t *testing.T) {
@@ -162,6 +186,11 @@ func TestClusterRecovery(t *testing.T) {
 		}
 	}
 	mutate(0, http.MethodPut, "", "")
+	for i, url := range urls {
+		if err := waitWritable(t.Context(), fmt.Sprintf("%s/plus-test/readiness-%d", url, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	g, ctx := errgroup.WithContext(t.Context())
 	g.SetLimit(8)
 	for i := range 16 {
@@ -237,6 +266,37 @@ func TestClusterRecovery(t *testing.T) {
 	restarted := endpoint(t, ids[leader], "cluster")
 	verify(restarted, true)
 	usage(restarted, 15)
+}
+
+func TestWaitWritable(t *testing.T) {
+	for _, code := range []string{"SlowDownWrite", "SlowDownRead"} {
+		t.Run(code, func(t *testing.T) {
+			var methods []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				methods = append(methods, r.Method)
+				if len(methods) == 1 || (code == "SlowDownWrite" && len(methods) == 3) {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					fmt.Fprintf(w, "<Error><Code>%s</Code></Error>", code)
+				}
+			}))
+			defer srv.Close()
+			err := waitWritable(t.Context(), srv.URL+"/bucket/probe")
+			if code == "SlowDownWrite" {
+				if err != nil || strings.Join(methods, ",") != "PUT,PUT,DELETE,DELETE" {
+					t.Fatal(err, methods)
+				}
+			} else if err == nil || len(methods) != 1 {
+				t.Fatal("unexpected retry", err, methods)
+			}
+		})
+	}
+	t.Run("cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if waitWritable(ctx, "http://127.0.0.1:1/bucket/probe") == nil {
+			t.Fatal("cancelled probe succeeded")
+		}
+	})
 }
 
 func TestDeleteAfterNodeLoss(t *testing.T) {
