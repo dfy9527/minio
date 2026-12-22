@@ -125,7 +125,9 @@ func request(ctx context.Context, method, url, body string) ([]byte, error) {
 // Only the idempotent delete immediately after node loss may retry a
 // transient write-quorum failure. Keep the node down until verification.
 func deleteAfterNodeLoss(ctx context.Context, url string) error {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	// Allow the in-flight grid calls and distributed locks to detect the
+	// lost node before the surviving nodes can complete the delete.
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	for {
 		_, err := request(ctx, http.MethodDelete, url, "")
