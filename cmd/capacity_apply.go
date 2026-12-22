@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-
-	"golang.org/x/sync/errgroup"
 )
 
 const deletePathChunk = 4096
@@ -64,58 +62,6 @@ func (s *usageSystem) loadPaths(ctx context.Context, base string, j capTask) ([]
 
 const capacityBatchSize = 1000
 
-const capacityPrefetchConcurrency = 8
-
-// prefetchDelete loads each affected shard once before any counters change.
-// Workers have private transaction maps; only the caller merges their results.
-// The caller retains the publish lock throughout, pinning the manifest used
-// here until the eventual atomic counters/cursor commit.
-func (t *usageTxn) prefetchDelete(keys []string) error {
-	ids := make(map[string]struct{})
-	for _, key := range keys {
-		kind := "f"
-		if strings.HasSuffix(key, "/") {
-			kind = "d"
-		}
-		ids[usageShard(kind, key)] = struct{}{}
-		// Match adjust exactly, including bucket root and repeated slashes.
-		for i := -1; i < len(key); i++ {
-			if i < 0 || key[i] == '/' {
-				ids[usageShard("d", key[:i+1])] = struct{}{}
-			}
-		}
-	}
-	type result struct {
-		id   string
-		part usagePart
-	}
-	results := make([]result, 0, len(ids))
-	for id := range ids {
-		if t.loaded[id] == nil {
-			results = append(results, result{id: id})
-		}
-	}
-	group, ctx := errgroup.WithContext(t.ctx)
-	group.SetLimit(capacityPrefetchConcurrency)
-	for i := range results {
-		group.Go(func() error {
-			// Reuse part's validation without sharing its mutable loaded map or
-			// borrowing read-only cached maps that this transaction will mutate.
-			reader := &usageTxn{sys: t.sys, ctx: ctx, base: t.base, manifest: t.manifest, loaded: map[string]usagePart{}}
-			part, err := reader.part(results[i].id)
-			results[i].part = part
-			return err
-		})
-	}
-	if err := group.Wait(); err != nil {
-		return err
-	}
-	for _, result := range results {
-		t.loaded[result.id] = result.part
-	}
-	return nil
-}
-
 // The manifest switch commits both counters and cursor. A failed switch
 // leaves the previous batch eligible for replay on any node.
 func (s *usageSystem) applyDelete(ctx context.Context, bucket, id string) (bool, error) {
@@ -136,18 +82,11 @@ func (s *usageSystem) applyDelete(ctx context.Context, bucket, id string) (bool,
 		return false, errCapacityCorrupt
 	}
 	end := min(j.Total, j.Applied+capacityBatchSize)
-	keys := make([]string, 0, end-j.Applied)
 	for pos := j.Applied; pos < end; pos++ {
 		key, e := t.pathAt(j, pos)
 		if e != nil {
 			return false, e
 		}
-		keys = append(keys, key)
-	}
-	if e = t.prefetchDelete(keys); e != nil {
-		return false, e
-	}
-	for _, key := range keys {
 		kind := "f"
 		if strings.HasSuffix(key, "/") {
 			kind = "d"
