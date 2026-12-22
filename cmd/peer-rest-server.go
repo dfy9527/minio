@@ -604,6 +604,21 @@ func (s *peerRESTServer) HealthHandler(w http.ResponseWriter, r *http.Request) {
 	s.IsValid(w, r)
 }
 
+func (s *peerRESTServer) deleteReadyHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.IsValid(w, r) {
+		s.writeErrorResponse(w, errInvalidArgument)
+		return
+	}
+	v := deleteTicket{r.Form.Get("bucket"), r.Form.Get("id"), r.Form.Get("token")}
+	if !IsValidBucketName(v.bucket) || isMinioMetaBucketName(v.bucket) || !validDeleteID(v.id) || !validDeleteID(v.token) {
+		s.writeErrorResponse(w, errInvalidArgument)
+		return
+	}
+	if u := activeUsage.Load(); u != nil && u.leader.Load() != nil {
+		u.readyDelete(v)
+	}
+}
+
 // VerifyBinary - verifies the downloaded binary is in-tact
 func (s *peerRESTServer) VerifyBinaryHandler(w http.ResponseWriter, r *http.Request) {
 	if !s.IsValid(w, r) {
@@ -1356,6 +1371,7 @@ func registerPeerRESTHandlers(router *mux.Router, gm *grid.Manager) {
 	server := &peerRESTServer{}
 	subrouter := router.PathPrefix(peerRESTPrefix).Subrouter()
 	subrouter.Methods(http.MethodPost).Path(peerRESTVersionPrefix + peerRESTMethodHealth).HandlerFunc(h(server.HealthHandler))
+	subrouter.Methods(http.MethodPost).Path(peerRESTVersionPrefix + peerDeleteReady).HandlerFunc(h(server.deleteReadyHandler)).Queries(restQueries("bucket", "id", "token")...)
 	subrouter.Methods(http.MethodPost).Path(peerRESTVersionPrefix + peerRESTMethodVerifyBinary).HandlerFunc(h(server.VerifyBinaryHandler)).Queries(restQueries(peerRESTURL, peerRESTSha256Sum, peerRESTReleaseInfo)...)
 	subrouter.Methods(http.MethodPost).Path(peerRESTVersionPrefix + peerRESTMethodCommitBinary).HandlerFunc(h(server.CommitBinaryHandler))
 	subrouter.Methods(http.MethodPost).Path(peerRESTVersionPrefix + peerRESTMethodGetReplicationMRF).HandlerFunc(httpTraceHdrs(server.GetReplicationMRFHandler)).Queries(restQueries(peerRESTBucket)...)

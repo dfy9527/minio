@@ -16,13 +16,14 @@ var activeUsage atomic.Pointer[usageSystem]
 var enableUsage atomic.Bool
 
 type usageSystem struct {
-	api      ObjectLayer
-	requests chan usageRequest
-	wake     chan struct{}
-	planMu   sync.Mutex
-	plans    map[string][]string
-	index    capacityIndex
-	leader   atomic.Pointer[capacityOwner]
+	api         ObjectLayer
+	deleteReady chan deleteTicket
+	requests    chan usageRequest
+	wake        chan struct{}
+	planMu      sync.Mutex
+	plans       map[string][]string
+	index       capacityIndex
+	leader      atomic.Pointer[capacityOwner]
 }
 type usageRequest struct {
 	record usageRecord
@@ -41,7 +42,7 @@ type usageRecord struct {
 }
 
 func newUsageSystem(api ObjectLayer) *usageSystem {
-	return &usageSystem{api: api, requests: make(chan usageRequest, 1024), wake: make(chan struct{}, 1)}
+	return &usageSystem{api: api, deleteReady: make(chan deleteTicket, 256), requests: make(chan usageRequest, 1024), wake: make(chan struct{}, 1)}
 }
 func (s *usageSystem) signal() {
 	select {

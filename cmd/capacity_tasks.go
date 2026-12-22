@@ -269,6 +269,7 @@ func (s *usageSystem) submitDelete(ctx context.Context, bucket, id string, keys 
 	if err = t.publish(); err != nil {
 		return empty, err
 	}
+	s.notifyDelete(deleteTicket{bucket, j.ID, j.Token})
 	return j, nil
 }
 

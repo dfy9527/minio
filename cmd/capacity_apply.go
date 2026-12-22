@@ -61,10 +61,15 @@ func (s *usageSystem) loadPaths(ctx context.Context, base string, j capTask) ([]
 }
 
 const capacityBatchSize = 1000
+const deleteApplyBatch = 4096
 
 // The manifest switch commits both counters and cursor. A failed switch
 // leaves the previous batch eligible for replay on any node.
 func (s *usageSystem) applyDelete(ctx context.Context, bucket, id string) (bool, error) {
+	return s.applyTicket(ctx, deleteTicket{bucket, id, ""})
+}
+func (s *usageSystem) applyTicket(ctx context.Context, ticket deleteTicket) (bool, error) {
+	bucket, id := ticket.bucket, ticket.id
 	ctx, release, e := s.lock(ctx, "publish/"+bucket, false)
 	if e != nil {
 		return false, e
@@ -75,18 +80,30 @@ func (s *usageSystem) applyDelete(ctx context.Context, bucket, id string) (bool,
 		return false, e
 	}
 	j, ok := t.manifest.DeleteTasks[id]
-	if !ok || (j.State != "accepted" && j.State != "applying") {
+	if !ok || (ticket.token != "" && ticket.token != j.Token) || (j.State != "accepted" && j.State != "applying") {
 		return false, nil
 	}
-	if j.Cutoff <= 0 || j.Applied >= j.Total {
+	if j.Cutoff <= 0 || j.Applied < 0 || j.Applied >= j.Total || j.Total > 1000000 {
 		return false, errCapacityCorrupt
 	}
-	end := min(j.Total, j.Applied+capacityBatchSize)
-	for pos := j.Applied; pos < end; pos++ {
-		key, e := t.pathAt(j, pos)
-		if e != nil {
-			return false, e
-		}
+	end := min(j.Total, j.Applied+deleteApplyBatch)
+	// Old cursors can start in the middle of a plan chunk.
+	start := j.Applied
+	if len(j.Chunks) > 0 {
+		start = j.Applied % deletePathChunk
+		end = min(end, j.Applied+deletePathChunk-start)
+	}
+	keys, e := t.chunk(j, j.Applied/deletePathChunk)
+	if e != nil {
+		return false, e
+	}
+	if start+end-j.Applied > len(keys) {
+		return false, errCapacityCorrupt
+	}
+	// Normalized targets never overlap. No ancestor of an exact file
+	// can itself be covered by an active deletion. Fresh files stay intact.
+	parents := make(map[string]usageValue)
+	for _, key := range keys[start : start+end-j.Applied] {
 		kind := "f"
 		if strings.HasSuffix(key, "/") {
 			kind = "d"
@@ -107,7 +124,12 @@ func (s *usageSystem) applyDelete(ctx context.Context, bucket, id string) (bool,
 		}
 		if kind == "f" {
 			if keep.Count == 0 {
-				err = t.set(key, usageValue{})
+				t.changes["f"+key] = usageValue{}
+				parent := key[:strings.LastIndexByte(key, '/')+1]
+				delta := parents[parent]
+				delta.Bytes += old.Bytes
+				delta.Count += old.Count
+				parents[parent] = delta
 			}
 		} else {
 			err = t.adjust(key, old, keep)
@@ -116,6 +138,11 @@ func (s *usageSystem) applyDelete(ctx context.Context, bucket, id string) (bool,
 			}
 		}
 		if err != nil {
+			return false, err
+		}
+	}
+	for parent, delta := range parents {
+		if err := t.adjust(parent, delta, usageValue{}); err != nil {
 			return false, err
 		}
 	}
@@ -132,7 +159,7 @@ func (s *usageSystem) applyDelete(ctx context.Context, bucket, id string) (bool,
 	return end < j.Total, nil
 }
 
-func (s *usageSystem) applyLoop(ctx context.Context) { s.queueLoop(ctx, false) }
+func (s *usageSystem) applyLoop(ctx context.Context) { s.consumeDeletes(ctx) }
 
 type planChunk struct{ First, Hash string }
 

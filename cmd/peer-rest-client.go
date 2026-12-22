@@ -394,6 +394,37 @@ func (client *peerRESTClient) ReloadSiteReplicationConfig(ctx context.Context) e
 	return err
 }
 
+const peerDeleteReady = "/capacity-delete-ready"
+
+func (s *usageSystem) notifyDelete(v deleteTicket) {
+	if s.leader.Load() != nil {
+		s.readyDelete(v)
+		return
+	}
+	if !globalIsDistErasure || globalNotificationSys == nil || activeUsage.Load() != s {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(GlobalContext, time.Second)
+		defer cancel()
+		owner, err := s.owner(ctx)
+		peers := globalNotificationSys.allPeerClients
+		if err != nil || owner.Node < 0 || owner.Node >= len(peers) {
+			return
+		}
+		peer := peers[owner.Node]
+		if peer == nil {
+			s.readyDelete(v)
+			return
+		}
+		values := url.Values{"bucket": {v.bucket}, "id": {v.id}, "token": {v.token}}
+		body, err := peer.callWithContext(ctx, peerDeleteReady, values, nil, 0)
+		if err == nil {
+			xhttp.DrainBody(body)
+		}
+	}()
+}
+
 // VerifyBinary - sends verify binary message to remote peers.
 func (client *peerRESTClient) VerifyBinary(ctx context.Context, u *url.URL, sha256Sum []byte, releaseInfo string, reader io.Reader) error {
 	values := make(url.Values)

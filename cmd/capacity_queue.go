@@ -52,6 +52,9 @@ func (s *usageSystem) reclaim(ctx context.Context, bucket, id, token, name strin
 }
 
 func (s *usageSystem) queueRound(ctx context.Context, clean bool) (bool, error) {
+	return s.scanTickets(ctx, clean, s.applyTicket)
+}
+func (s *usageSystem) scanTickets(ctx context.Context, clean bool, apply func(context.Context, deleteTicket) (bool, error)) (bool, error) {
 	var failed error
 	more := false
 	// Enumerate tickets only. Bucket scans are reserved for upgrade recovery.
@@ -87,7 +90,7 @@ func (s *usageSystem) queueRound(ctx context.Context, clean bool) (bool, error) 
 			e = s.cleanDelete(ctx, b, id)
 		case !clean && (j.State == "accepted" || j.State == "applying"):
 			var pending bool
-			pending, e = s.applyDelete(ctx, b, id)
+			pending, e = apply(ctx, deleteTicket{b, id, token})
 			more = more || pending
 		}
 		failed = errors.Join(failed, e)
@@ -117,28 +120,70 @@ func (s *usageSystem) recoverTickets(ctx context.Context) error {
 }
 
 func (s *usageSystem) queueLoop(ctx context.Context, clean bool) {
-	interval := 200 * time.Millisecond
-	if clean {
-		interval = 500 * time.Millisecond
-	}
-	var recovery time.Time
 	for ctx.Err() == nil {
-		if !clean && time.Now().After(recovery) {
-			e := s.recoverTickets(ctx)
-			scannerLogIf(ctx, e)
+		_, err := s.queueRound(ctx, clean)
+		scannerLogIf(ctx, err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+type deleteTicket struct{ bucket, id, token string }
+
+func (s *usageSystem) readyDelete(v deleteTicket) {
+	select {
+	case s.deleteReady <- v:
+	default:
+	} // Durable scan covers overflow.
+}
+
+func (s *usageSystem) consumeDeletes(ctx context.Context) {
+	var queue []deleteTicket
+	queued := map[deleteTicket]bool{}
+	push := func(v deleteTicket) {
+		if !queued[v] {
+			queue = append(queue, v)
+			queued[v] = true
+		}
+	}
+	var recovery, scan time.Time
+	for ctx.Err() == nil {
+		if time.Now().After(recovery) {
+			err := s.recoverTickets(ctx)
+			scannerLogIf(ctx, err)
 			recovery = time.Now().Add(time.Hour)
-			if e != nil {
+			if err != nil {
 				recovery = time.Now().Add(time.Minute)
 			}
 		}
-		more, e := s.queueRound(ctx, clean)
-		scannerLogIf(ctx, e)
-		if more {
+		for n := len(s.deleteReady); n > 0; n-- {
+			push(<-s.deleteReady)
+		}
+		if time.Now().After(scan) {
+			_, err := s.scanTickets(ctx, false, func(_ context.Context, v deleteTicket) (bool, error) { push(v); return false, nil })
+			scannerLogIf(ctx, err)
+			scan = time.Now().Add(200 * time.Millisecond)
+		}
+		if len(queue) == 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case v := <-s.deleteReady:
+				push(v)
+			case <-time.After(time.Until(scan)):
+			}
 			continue
 		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(interval):
+		v := queue[0]
+		queue = queue[1:]
+		delete(queued, v)
+		more, err := s.applyTicket(ctx, v)
+		scannerLogIf(ctx, err)
+		if more {
+			push(v)
 		}
 	}
 }

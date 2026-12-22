@@ -156,7 +156,7 @@ func testSharedCapacityDelete(t *testing.T, multiPool bool) {
 	drain()
 	verify("", 16, 5)
 	keys := []string{"a/b/y", "a/empty"}
-	for i := 0; i < 999; i++ {
+	for i := 0; i < deleteApplyBatch-1; i++ {
 		keys = append(keys, fmt.Sprintf("z/%04d", i))
 	}
 	exact, err := s.submitDelete(ctx, bucket, mustGetUUID(), keys)
@@ -172,7 +172,7 @@ func testSharedCapacityDelete(t *testing.T, multiPool bool) {
 	}
 	mid, err := s.deleteTask(ctx, bucket, exact.ID)
 	check(err)
-	if mid.State != "applying" || mid.Applied != 1000 {
+	if mid.State != "applying" || mid.Applied != deleteApplyBatch {
 		t.Fatal(mid)
 	}
 	more, err = newUsageSystem(api).applyDelete(ctx, bucket, exact.ID)
@@ -238,5 +238,81 @@ func TestCapacityTimeBoundary(t *testing.T) {
 		if o.beforeCleanup(cutoff) != tc.want {
 			t.Fatal(tc)
 		}
+	}
+}
+
+// Resume from a pre-upgrade cursor with both inline and chunked plans.
+// The replacement at the cursor must survive, and a stale ticket must
+// never advance the new task.
+func TestCapacityResumeOldCursor(t *testing.T) {
+	ctx := t.Context()
+	api, roots, err := prepareErasure(ctx, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer removeRoots(roots)
+	defer api.Shutdown(ctx)
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	for _, chunked := range []bool{false, true} {
+		bucket := fmt.Sprintf("resume-old-%t", chunked)
+		check(api.MakeBucket(ctx, bucket, MakeBucketOptions{}))
+		s := newUsageSystem(api)
+		check(s.initialize(ctx, bucket, false))
+		tx, err := s.open(ctx, bucket)
+		check(err)
+		keys := make([]string, 4098)
+		for i := range keys {
+			keys[i] = fmt.Sprintf("a//b/%04d", i)
+		}
+		j := capTask{ID: mustGetUUID(), Token: mustGetUUID(), State: "applying", Cutoff: 100, Applied: 1000, Total: len(keys), Roots: keys}
+		if chunked {
+			j.External = true
+			j.Roots = nil
+			check(s.stagePaths(ctx, tx.base, &j, keys))
+		}
+		for _, i := range []int{1000, 1001, 4096, 4097} {
+			v := usageValue{Count: 1, Bytes: 3}
+			if i == 1000 {
+				v.Boundary = j.Cutoff
+			}
+			check(tx.set(keys[i], v))
+		}
+		tx.manifest.DeleteTasks = map[string]capTask{j.ID: j}
+		check(tx.publish())
+		_, err = s.applyTicket(ctx, deleteTicket{bucket, j.ID, mustGetUUID()})
+		check(err)
+		mid, err := s.deleteTask(ctx, bucket, j.ID)
+		check(err)
+		if mid.Applied != 1000 {
+			t.Fatal(mid.Applied)
+		}
+		for {
+			n := newUsageSystem(api)
+			more, e := n.applyTicket(ctx, deleteTicket{bucket, j.ID, j.Token})
+			n.index.close()
+			check(e)
+			if !more {
+				break
+			}
+		}
+		tx, err = s.open(ctx, bucket)
+		check(err)
+		done := tx.manifest.DeleteTasks[j.ID]
+		if done.Applied != len(keys) || done.Files != 3 || done.Bytes != 9 || done.State != "cleaning" {
+			t.Fatalf("unexpected progress %d %d %d %s", done.Applied, done.Files, done.Bytes, done.State)
+		}
+		for _, prefix := range []string{"", "a/", "a//", "a//b/"} {
+			v, e := tx.directoryValue(prefix)
+			check(e)
+			if v.Bytes != 3 || v.Count != 1 {
+				t.Fatalf("%q: %+v", prefix, v)
+			}
+		}
+		s.index.close()
 	}
 }
