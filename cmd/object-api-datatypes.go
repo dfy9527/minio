@@ -119,7 +119,7 @@ type BucketInfo struct {
 
 // ObjectInfo - represents object metadata.
 type ObjectInfo struct {
-	capacityTime string
+	capacityCommit string
 	// Name of the bucket.
 	Bucket string
 

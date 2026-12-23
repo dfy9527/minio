@@ -234,17 +234,17 @@ func TestCapacityTimeBoundary(t *testing.T) {
 	}{
 		{"1000000", 2000000, true}, {"1000001", 1, false}, {"1000002", 1, false}, {"invalid", 1, false}, {"", 1000000, true}, {"", 1000001, false},
 	} {
-		o := ObjectInfo{capacityTime: tc.stamp, ModTime: time.Unix(0, tc.mod)}
+		o := ObjectInfo{capacityCommit: tc.stamp, ModTime: time.Unix(0, tc.mod)}
 		if o.beforeCleanup(cutoff) != tc.want {
 			t.Fatal(tc)
 		}
 	}
 }
 
-// Resume from a pre-upgrade cursor with both inline and chunked plans.
+// Resume from a persisted cursor with both inline and chunked plans.
 // The replacement at the cursor must survive, and a stale ticket must
 // never advance the new task.
-func TestCapacityResumeOldCursor(t *testing.T) {
+func TestCapacityResumeCursor(t *testing.T) {
 	ctx := t.Context()
 	api, roots, err := prepareErasure(ctx, 4)
 	if err != nil {
@@ -259,7 +259,7 @@ func TestCapacityResumeOldCursor(t *testing.T) {
 		}
 	}
 	for _, chunked := range []bool{false, true} {
-		bucket := fmt.Sprintf("resume-old-%t", chunked)
+		bucket := fmt.Sprintf("resume-%t", chunked)
 		check(api.MakeBucket(ctx, bucket, MakeBucketOptions{}))
 		s := newUsageSystem(api)
 		check(s.initialize(ctx, bucket, false))
@@ -276,9 +276,10 @@ func TestCapacityResumeOldCursor(t *testing.T) {
 			check(s.stagePaths(ctx, tx.base, &j, keys))
 		}
 		for _, i := range []int{1000, 1001, 4096, 4097} {
-			v := usageValue{Count: 1, Bytes: 3}
+			v := usageValue{Count: 1, Bytes: 3, ObjectTime: 99}
 			if i == 1000 {
-				v.Boundary = j.Cutoff
+				v.BoundaryToken = j.Token
+				v.ObjectTime = 101
 			}
 			check(tx.set(keys[i], v))
 		}

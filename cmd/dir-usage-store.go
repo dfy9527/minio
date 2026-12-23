@@ -13,7 +13,6 @@ import (
 // Only the manifest is overwritten. Readers hold the snapshot lock.
 // A WAL segment is acknowledged only after all its snapshots are durable.
 type usageManifest struct {
-	HighWater   int64 `json:",omitempty"`
 	Generation  string
 	UpdatedAt   time.Time
 	Parts       map[string]string  `json:",omitempty"` // migration only
@@ -22,22 +21,24 @@ type usageManifest struct {
 }
 
 type usageValue struct {
-	FreshAt    int64 `json:"freshAt,omitempty"`
-	FreshBytes int64 `json:"freshBytes,omitempty"`
-	FreshCount int64 `json:"freshCount,omitempty"`
-	Boundary   int64 `json:"boundary,omitempty"`
-	Bytes      int64 `json:"bytes"`
-	Count      int64 `json:"count"`
+	BoundaryToken string `json:"boundaryToken,omitempty"`
+	FreshToken    string `json:"freshToken,omitempty"`
+	ObjectTime    int64  `json:"objectTime,omitempty"`
+	Pending       bool   `json:"pending,omitempty"`
+	FreshBytes    int64  `json:"freshBytes,omitempty"`
+	FreshCount    int64  `json:"freshCount,omitempty"`
+	Bytes         int64  `json:"bytes"`
+	Count         int64  `json:"count"`
 }
 
 // While a root awaits its batch, raw counters include both sides of the
 // boundary. Keep a subtotal for writes that must survive the deduction.
-func (v usageValue) visibleAfter(cutoff int64) usageValue {
-	if v.Boundary == cutoff {
+func (v usageValue) visibleAfter(token string) usageValue {
+	if v.BoundaryToken == token {
 		return v
 	}
-	if v.FreshAt == cutoff {
-		return usageValue{Bytes: v.FreshBytes, Count: v.FreshCount, Boundary: cutoff}
+	if v.FreshToken == token {
+		return usageValue{Bytes: v.FreshBytes, Count: v.FreshCount, BoundaryToken: token}
 	}
 	return usageValue{}
 }
@@ -96,16 +97,16 @@ func (t *usageTxn) set(key string, next usageValue) error {
 	if err != nil {
 		return err
 	}
-	cutoff, applied, e := t.boundary(key)
+	task, applied, e := t.boundary(key)
 	if e != nil {
 		return e
 	}
 	if applied {
-		if old.Boundary != cutoff {
+		if old.BoundaryToken != task.Token {
 			old = usageValue{}
 		}
 		if next.Count != 0 {
-			next.Boundary = cutoff
+			next.BoundaryToken = task.Token
 		}
 	}
 	if old == next {
@@ -126,25 +127,25 @@ func (t *usageTxn) adjust(key string, old, next usageValue) error {
 		if e != nil {
 			return e
 		}
-		cutoff, applied, e := t.boundary(dir)
+		task, applied, e := t.boundary(dir)
 		if e != nil {
 			return e
 		}
-		if cutoff > 0 {
+		if task.Cutoff > 0 {
 			if applied {
-				v = v.visibleAfter(cutoff)
-				v.Boundary = cutoff
+				v = v.visibleAfter(task.Token)
+				v.BoundaryToken = task.Token
 			} else {
-				if v.FreshAt != cutoff {
-					v.FreshAt = cutoff
+				if v.FreshToken != task.Token {
+					v.FreshToken = task.Token
 					v.FreshBytes = 0
 					v.FreshCount = 0
 				}
-				if old.Boundary == cutoff {
+				if old.BoundaryToken == task.Token {
 					v.FreshBytes -= old.Bytes
 					v.FreshCount -= old.Count
 				}
-				if next.Boundary == cutoff {
+				if next.BoundaryToken == task.Token {
 					v.FreshBytes += next.Bytes
 					v.FreshCount += next.Count
 				}
@@ -174,7 +175,7 @@ func visibleUsage(o ObjectInfo) (usageValue, error) {
 	if n < 0 {
 		return usageValue{}, errors.New("invalid logical size")
 	}
-	return usageValue{Bytes: n, Count: 1}, nil
+	return usageValue{Bytes: n, Count: 1, ObjectTime: o.objectTime()}, nil
 }
 
 func (s *usageSystem) refresh(ctx context.Context, bucket string, keys map[string]bool) error {
@@ -188,8 +189,13 @@ func (s *usageSystem) refresh(ctx context.Context, bucket string, keys map[strin
 		return err
 	}
 	if t.manifest.Generation == "" {
-		return nil
-	} // No baseline for historical buckets.
+		// Publish the initial scan before acknowledging this bucket's WAL.
+		err = s.baseline(ctx, bucket, false)
+		if isErrBucketNotFound(err) {
+			return nil
+		} // The bucket was removed.
+		return err
+	}
 	prefixes := map[string]bool{}
 	for k, prefix := range keys {
 		if prefix {
@@ -220,16 +226,16 @@ func (s *usageSystem) refresh(ctx context.Context, bucket string, keys map[strin
 			o, e := s.api.GetObjectInfo(ctx, bucket, k, ObjectOptions{NoAuditLog: true, capacityReadOnly: true})
 			var v usageValue
 			if e == nil {
-				cutoff, applied, err := t.boundary(k)
+				task, applied, err := t.boundary(k)
 				if err != nil {
 					return err
 				}
-				fresh := cutoff > 0 && !o.beforeCleanup(cutoff)
-				if !applied || fresh {
-					v, e = visibleUsage(o)
-					if fresh {
-						v.Boundary = cutoff
-					}
+				v, e = visibleUsage(o)
+				if task.Cutoff > 0 && !beforeBoundary(v.ObjectTime, task.Cutoff) {
+					v.BoundaryToken = task.Token
+				} else if applied {
+					// Verify late replacements even when the cleanup cursor already passed.
+					v.Pending = true
 				}
 			} else if isErrObjectNotFound(e) {
 				e = nil
@@ -245,6 +251,13 @@ func (s *usageSystem) refresh(ctx context.Context, bucket string, keys map[strin
 		return err
 	}
 	for _, item := range values {
+		if item.value.Pending {
+			if err := t.set(item.key, usageValue{}); err != nil {
+				return err
+			}
+			t.changes["f"+item.key] = item.value
+			continue
+		}
 		if e := t.set(item.key, item.value); e != nil {
 			return e
 		}

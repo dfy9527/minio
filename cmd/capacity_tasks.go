@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/minio/pkg/v3/policy"
@@ -63,20 +64,21 @@ func (j capTask) overlaps(key string) bool {
 	i := sort.SearchStrings(roots, key)
 	return strings.HasSuffix(key, "/") && i < len(roots) && strings.HasPrefix(roots[i], key)
 }
-func (t *usageTxn) boundary(key string) (int64, bool, error) {
+
+func (t *usageTxn) boundary(key string) (capTask, bool, error) {
 	for _, j := range t.manifest.DeleteTasks {
 		if j.State == "done" {
 			continue
 		}
 		i, e := t.lookup(j, key, false)
 		if e != nil {
-			return 0, false, e
+			return capTask{}, false, e
 		}
 		if i >= 0 {
-			return j.Cutoff, i < j.Applied, nil
+			return j, i < j.Applied, nil
 		}
 	}
-	return 0, false, nil
+	return capTask{}, false, nil
 }
 func (s *usageSystem) checkScope(ctx context.Context, bucket string, keys []string, prefix bool, token string) error {
 	t, e := s.open(ctx, bucket)
@@ -255,15 +257,12 @@ func (s *usageSystem) submitDelete(ctx context.Context, bucket, id string, keys 
 	if t.manifest.Generation == "" {
 		return empty, errServerNotInitialized
 	}
-	// Persist the boundary before publishing the task. An interrupted
-	// submission can advance the clock, but cannot authorize a deletion.
-	if j.Cutoff, err = s.advanceCutoff(ctx, bucket); err != nil {
-		return empty, err
-	}
+	// The exclusive gate orders the timestamp with respect to mutations.
+	j.Cutoff = time.Now().UnixNano()
 	if t.manifest.DeleteTasks == nil {
 		t.manifest.DeleteTasks = map[string]capTask{}
 	}
-	t.manifest.HighWater = j.Cutoff
+
 	t.manifest.DeleteTasks[id] = j
 	t.metadataChanged = true
 	if err = t.publish(); err != nil {
@@ -475,9 +474,36 @@ func (s *usageSystem) finishDelete(ctx context.Context, bucket string, j capTask
 	if current := t.manifest.DeleteTasks[j.ID]; current.Token != j.Token || current.State != "cleaning" {
 		return errScopeFrozen
 	}
+	// Read original directory totals even when their cleaned rows have
+	// already been staged. Accumulate all surviving replacements once.
+	survivors := *t
+	survivors.changes = nil
+	survivors.totals = usagePart{}
 	if err := t.eachTarget(j, func(k string, old usageValue) error {
-		v := old.visibleAfter(j.Cutoff)
-		v.Boundary = 0
+		// Clock skew can hide a replacement behind the cleanup cursor.
+		// Recheck these rows after the final physical pass.
+		if k[0] == 'f' && old.Pending {
+			o, err := s.api.GetObjectInfo(ctx, bucket, k[1:], ObjectOptions{NoAuditLog: true, capacityReadOnly: true})
+			if err != nil && !isErrObjectNotFound(err) {
+				return err
+			}
+			if err == nil {
+				next, e := visibleUsage(o)
+				if e != nil {
+					return e
+				}
+				if e = survivors.adjust(k[1:], usageValue{}, next); e != nil {
+					return e
+				}
+				t.changes[k] = next
+				if len(t.changes) >= 4096 {
+					return t.stageRows(false)
+				}
+				return nil
+			}
+		}
+		v := old.visibleAfter(j.Token)
+		v.BoundaryToken = ""
 		t.changes[k] = v
 		if len(t.changes) >= 4096 {
 			return t.stageRows(false)
@@ -485,6 +511,15 @@ func (s *usageSystem) finishDelete(ctx context.Context, bucket string, j capTask
 		return nil
 	}); err != nil {
 		return err
+	}
+	for key, v := range survivors.totals {
+		v.BoundaryToken = ""
+		t.changes[key] = v
+		if len(t.changes) >= 4096 {
+			if err := t.stageRows(false); err != nil {
+				return err
+			}
+		}
 	}
 	j.State = "done"
 	j.Cleaned = j.Total

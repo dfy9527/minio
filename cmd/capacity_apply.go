@@ -113,7 +113,12 @@ func (s *usageSystem) applyTicket(ctx context.Context, ticket deleteTicket) (boo
 			return false, err
 		}
 
-		keep := old.visibleAfter(j.Cutoff)
+		keep := old.visibleAfter(j.Token)
+		if kind == "f" && old.Count != 0 && !beforeBoundary(old.ObjectTime, j.Cutoff) {
+			keep = old
+			keep.BoundaryToken = j.Token
+			t.changes[kind+key] = keep
+		}
 		if keep.Bytes > old.Bytes || keep.Count > old.Count || keep.Count < 0 || keep.Bytes < 0 {
 			return false, errCapacityCorrupt
 		}

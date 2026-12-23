@@ -157,12 +157,11 @@ func (er erasureObjects) CopyObject(ctx context.Context, srcBucket, srcObject, d
 	// check inline before overwriting metadata.
 	inlineData := fi.InlineData()
 
-	boundary := fi.Metadata[capacityTimeKey]
+	commit := fi.Metadata[capacityCommitKey]
 	fi.Metadata = srcInfo.UserDefined
-	if boundary != "" {
-		fi.Metadata[capacityTimeKey] = boundary
-	} else {
-		delete(fi.Metadata, capacityTimeKey)
+	clearCapacityTime(fi.Metadata)
+	if commit != "" {
+		fi.Metadata[capacityCommitKey] = commit
 	}
 	srcInfo.UserDefined["etag"] = srcInfo.ETag
 

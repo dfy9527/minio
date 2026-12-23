@@ -19,6 +19,7 @@ type usageSystem struct {
 	api         ObjectLayer
 	deleteReady chan deleteTicket
 	requests    chan usageRequest
+	stopped     chan struct{}
 	wake        chan struct{}
 	planMu      sync.Mutex
 	plans       map[string][]string
@@ -31,9 +32,8 @@ type usageRequest struct {
 	done   chan struct{}
 }
 type usageLease struct {
-	cutoff int64
-	ctx    context.Context
-	err    error
+	ctx context.Context
+	err error
 }
 type usageRecord struct {
 	Bucket string
@@ -42,7 +42,7 @@ type usageRecord struct {
 }
 
 func newUsageSystem(api ObjectLayer) *usageSystem {
-	return &usageSystem{api: api, deleteReady: make(chan deleteTicket, 256), requests: make(chan usageRequest, 1024), wake: make(chan struct{}, 1)}
+	return &usageSystem{api: api, stopped: make(chan struct{}), deleteReady: make(chan deleteTicket, 256), requests: make(chan usageRequest, 1024), wake: make(chan struct{}, 1)}
 }
 func (s *usageSystem) signal() {
 	select {
@@ -91,11 +91,16 @@ func beginUsage(ctx context.Context, bucket string, prefix bool, keys ...string)
 	finish := func() { close(r.done); release() }
 	select {
 	case s.requests <- r:
+	case <-s.stopped:
+		release()
+		return ctx, nil, context.Canceled
 	case <-ctx.Done():
 		release()
 		return ctx, nil, ctx.Err()
 	}
 	select {
+	case <-s.stopped:
+		err = context.Canceled
 	case lease := <-r.ready:
 		err = lease.err
 		if err == nil {
@@ -103,7 +108,7 @@ func beginUsage(ctx context.Context, bucket string, prefix bool, keys ...string)
 			op, cancel := context.WithCancel(ctx)
 			stop := context.AfterFunc(lease.ctx, cancel)
 			if lease.ctx.Err() == nil && op.Err() == nil {
-				return context.WithValue(op, cutoffKey{}, lease.cutoff), func() { stop(); cancel(); finish() }, nil
+				return context.WithValue(op, usageWriteKey{}, true), func() { stop(); cancel(); finish() }, nil
 			}
 			stop()
 			cancel()
@@ -114,85 +119,6 @@ func beginUsage(ctx context.Context, bucket string, prefix bool, keys ...string)
 	}
 	finish()
 	return ctx, nil, err
-}
-
-// Each immutable segment has a unique lock. A recovering consumer must pass
-// this barrier before reading the keys. No shared append pointer is required.
-func (s *usageSystem) writeLoop(ctx context.Context) {
-	for {
-		var first usageRequest
-		select {
-		case <-ctx.Done():
-			return
-		case first = <-s.requests:
-		}
-		batch := []usageRequest{first}
-		timer := time.NewTimer(time.Millisecond)
-	collect:
-		for n := len(first.record.Keys); n < 1000; {
-			select {
-			case r := <-s.requests:
-				batch = append(batch, r)
-				n += len(r.record.Keys)
-			case <-timer.C:
-				break collect
-			case <-ctx.Done():
-				break collect
-			}
-		}
-		timer.Stop()
-		s.register(ctx, batch)
-	}
-}
-func (s *usageSystem) register(ctx context.Context, batch []usageRequest) {
-	id := mustGetUUID()
-	floors := make(map[string]int64)
-	c, unlock, err := s.lock(ctx, "batch/"+id, false)
-	if err == nil {
-		// Requests already hold the shared gate. One tiny read per bucket
-		// per batch suffices regardless of the number of active deletion paths.
-		for _, r := range batch {
-			b := r.record.Bucket
-			if _, ok := floors[b]; ok {
-				continue
-			}
-			floors[b], err = s.readCutoff(c, b)
-			if err != nil {
-				break
-			}
-		}
-		records := make([]usageRecord, len(batch))
-		for i, r := range batch {
-			records[i] = r.record
-		}
-		var data []byte
-		if err == nil {
-			data, err = json.Marshal(records)
-		}
-		if err == nil {
-			err = saveConfig(c, s.api, usageWAL+id, data)
-		}
-		if err != nil {
-			unlock()
-		}
-	}
-	for _, r := range batch {
-		r.ready <- usageLease{ctx: c, err: err, cutoff: floors[r.record.Bucket]}
-	}
-	if err != nil {
-		return
-	}
-	go func() {
-		defer s.signal()
-		defer unlock()
-		for _, r := range batch {
-			select {
-			case <-r.done:
-			case <-c.Done():
-				return
-			}
-		}
-	}()
 }
 
 func (s *usageSystem) walk(ctx context.Context, bucket, prefix string, fn func(ObjectInfo) error) error {

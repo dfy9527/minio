@@ -159,12 +159,12 @@ func (t *usageTxn) directoryValue(key string) (usageValue, error) {
 		return usageValue{}, err
 	}
 
-	cutoff, applied, err := t.boundary(key)
+	task, applied, err := t.boundary(key)
 	if err != nil {
 		return usageValue{}, err
 	}
 	if applied {
-		v = v.visibleAfter(cutoff)
+		v = v.visibleAfter(task.Token)
 	}
 	return v, nil
 }

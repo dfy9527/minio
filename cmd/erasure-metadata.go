@@ -151,7 +151,7 @@ func (fi FileInfo) ToObjectInfo(bucket, object string, versioned bool) ObjectInf
 	// remove to avoid it from appearing as part of
 	// response headers. e.g, X-Minio-* or X-Amz-*.
 	// Tags have also been extracted, we remove that as well.
-	objInfo.capacityTime = fi.Metadata[capacityTimeKey]
+	objInfo.capacityCommit = fi.Metadata[capacityCommitKey]
 	objInfo.UserDefined = cleanMetadata(fi.Metadata)
 
 	// All the parts per object.

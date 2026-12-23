@@ -81,8 +81,8 @@ func TestCapacityCleanupResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := &cleanupTestStore{ObjectLayer: api, bucket: bucket, fail: "b", calls: map[string]int{}, retained: map[string]ObjectInfo{
-		"a": {Name: "a", Size: 3, ModTime: time.Now(), capacityTime: "100"},
-		"c": {Name: "c", Size: 3, ModTime: time.Now(), capacityTime: "100"},
+		"a": {Name: "a", Size: 3, ModTime: time.Now(), capacityCommit: "100"},
+		"c": {Name: "c", Size: 3, ModTime: time.Now(), capacityCommit: "100"},
 	}}
 	s := newUsageSystem(store)
 	if err = s.initialize(ctx, bucket, false); err != nil {
