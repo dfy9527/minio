@@ -51,7 +51,7 @@ func launch(t *testing.T, flags []string, storage string) string {
 	t.Cleanup(func() {
 		defer docker(t, "rm", "-fv", id)
 		if t.Failed() {
-			docker(t, "logs", "--tail", "25", id)
+			t.Logf("container %s: %s", id, docker(t, "logs", "--tail", "25", id))
 		}
 	})
 	return id
@@ -256,6 +256,7 @@ func TestClusterRecovery(t *testing.T) {
 		t.Fatal("leader index missing")
 	}
 	mutate(2, http.MethodPut, "/a/b/0", "xyz")
+	t.Logf("stopping leader node%d; verifying reads on node%d", leader, (leader+2)%4)
 	docker(t, "kill", ids[leader])
 	if err := deleteAfterNodeLoss(t.Context(), urls[(leader+1)%4]+"/plus-test/a/b/1"); err != nil {
 		t.Fatal(err)

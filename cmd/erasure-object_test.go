@@ -1184,6 +1184,64 @@ func TestGetObjectInlineNotInline(t *testing.T) {
 	}
 }
 
+func TestCapacityOverwriteReadQuorum(t *testing.T) {
+	ctx := t.Context()
+	api, roots, err := prepareErasure(ctx, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer removeRoots(roots)
+	defer api.Shutdown(ctx)
+	const bucket, key = "overwrite-test", "a/b/0"
+	if err = api.MakeBucket(ctx, bucket, MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	set := api.(*erasureServerPools).serverPools[0].sets[0]
+	disks := set.getDisks()
+	if _, err = api.PutObject(ctx, bucket, key, mustGetPutObjReader(t, bytes.NewBufferString("x"), 1, "", ""), ObjectOptions{MaxParity: true}); err != nil {
+		t.Fatal(err)
+	}
+	// One drive misses the overwrite. A different drive then goes offline.
+	view := *set
+	view.getDisks = func() []StorageAPI { return []StorageAPI{nil, disks[1], disks[2], disks[3]} }
+	if _, err = view.PutObject(ctx, bucket, key, mustGetPutObjReader(t, bytes.NewBufferString("xyz"), 3, "", ""), ObjectOptions{MaxParity: true}); err != nil {
+		t.Fatal(err)
+	}
+	view.getDisks = func() []StorageAPI { return []StorageAPI{disks[0], nil, disks[2], disks[3]} }
+	// Simulate a global default from a larger set without changing the
+	// actual 2+2 layout of the object written above.
+	storageclass.ConfigLock.RLock()
+	previous := globalStorageClass
+	storageclass.ConfigLock.RUnlock()
+	defer func() {
+		storageclass.ConfigLock.Lock()
+		globalStorageClass = previous
+		storageclass.ConfigLock.Unlock()
+	}()
+	globalStorageClass.Update(storageclass.Config{Standard: storageclass.StorageClass{Parity: 4}})
+	opts := ObjectOptions{FastGetObjInfo: true}
+	gr, err := view.GetObjectNInfo(ctx, bucket, key, nil, nil, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(gr)
+	gr.Close()
+	if err != nil || string(data) != "xyz" {
+		t.Fatalf("got %q, %v", data, err)
+	}
+	// A transient read failure leaves two different generations. Neither
+	// is authoritative and absence has not been established either.
+	view.getDisks = func() []StorageAPI { return []StorageAPI{disks[0], nil, nil, disks[3]} }
+	for _, opts := range []ObjectOptions{opts, {capacityReadOnly: true}} {
+		if _, err = view.GetObjectInfo(ctx, bucket, key, opts); !isErrReadQuorum(err) {
+			t.Fatalf("expected read quorum error, got %T: %v", err, err)
+		}
+		if _, err = view.GetObjectInfo(ctx, bucket, "missing", opts); !isErrObjectNotFound(err) {
+			t.Fatalf("missing object: %v", err)
+		}
+	}
+}
+
 // Test reading an object with some outdated data in some disks
 func TestGetObjectWithOutdatedDisks(t *testing.T) {
 	if runtime.GOOS == globalWindowsOSName {

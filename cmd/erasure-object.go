@@ -645,6 +645,17 @@ func pickLatestQuorumFilesInfo(ctx context.Context, rawFileInfos []RawFileInfo, 
 	meta := &xlMetaV2{versions: mergeXLV2Versions(readQuorum, false, 1, metadataShallowVersions...)}
 	lfi, err := meta.ToFileInfo(bucket, object, "", inclFreeVers, true)
 	if err != nil {
+		// An empty merge can mean that the readable drives disagree on
+		// the generation, not that they reported the object missing.
+		// Preserve actual not-found votes and let quorum reduction decide.
+		if len(meta.versions) == 0 && errors.Is(err, errFileNotFound) {
+			for _, versions := range metadataShallowVersions {
+				if len(versions) != 0 {
+					err = errErasureReadQuorum
+					break
+				}
+			}
+		}
 		for i := range errs {
 			if errs[i] == nil {
 				errs[i] = err
@@ -835,19 +846,13 @@ func (er erasureObjects) getObjectFileInfo(ctx context.Context, bucket, object s
 	// minDisks value is only to reduce the number of calls
 	// to the disks; this value is not accurate because we do
 	// not know the storage class of the object yet
-	minDisks := 0
-	if p := globalStorageClass.GetParityForSC(""); p > -1 {
-		minDisks = er.setDriveCount - p
-	} else {
-		minDisks = er.setDriveCount - er.defaultParityCount
+	parity := globalStorageClass.GetParityForSC("")
+	if parity < 0 {
+		parity = er.defaultParityCount
 	}
-
-	if minDisks == er.setDriveCount/2 {
-		// when data and parity are same we must atleast
-		// wait for response from 1 extra drive to avoid
-		// split-brain.
-		minDisks++
-	}
+	// Always require a majority, even if the global parity was chosen
+	// for a larger set. In particular, zero missing votes cannot mean 404.
+	minDisks := max(er.setDriveCount-parity, er.setDriveCount/2+1)
 
 	calcQuorum := func(metaArr []FileInfo, errs []error) (FileInfo, []FileInfo, []StorageAPI, time.Time, string, error) {
 		readQuorum, _, err := objectQuorumFromMeta(ctx, metaArr, errs, er.defaultParityCount)
