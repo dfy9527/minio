@@ -103,12 +103,17 @@ func (s *usageSystem) applyTicket(ctx context.Context, ticket deleteTicket) (boo
 	// Normalized targets never overlap. No ancestor of an exact file
 	// can itself be covered by an active deletion. Fresh files stay intact.
 	parents := make(map[string]usageValue)
+	it, e := t.targetIter()
+	if e != nil {
+		return false, e
+	}
+	defer it.Close()
 	for _, key := range keys[start : start+end-j.Applied] {
 		kind := "f"
 		if strings.HasSuffix(key, "/") {
 			kind = "d"
 		}
-		old, err := t.get(kind + key)
+		old, err := t.targetValue(it, kind+key)
 		if err != nil {
 			return false, err
 		}

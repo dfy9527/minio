@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/minio/pkg/v3/policy"
+	"golang.org/x/sync/errgroup"
 )
 
 var errCapacityCorrupt = errors.New("invalid shared deletion record")
@@ -258,6 +259,7 @@ func (s *usageSystem) submitDelete(ctx context.Context, bucket, id string, keys 
 		return empty, errServerNotInitialized
 	}
 	// The exclusive gate orders the timestamp with respect to mutations.
+	s.invalidateHints(bucket, nil, true, "")
 	j.Cutoff = time.Now().UnixNano()
 	if t.manifest.DeleteTasks == nil {
 		t.manifest.DeleteTasks = map[string]capTask{}
@@ -299,6 +301,7 @@ func (s *usageSystem) checkpointDelete(ctx context.Context, bucket string, progr
 }
 
 const cleanupBatchSize = 128
+const cleanupWorkers = 4
 
 // Replaying a timestamp-bounded root after a crash is safe. The object layer
 // revalidates Token under the mutation gate before every physical deletion.
@@ -326,17 +329,8 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 	}
 	// Plan chunks are immutable and do not need to pin a mutable usage snapshot.
 	plan := &usageTxn{sys: s, ctx: ctx, base: bucketMetaPrefix + "/" + bucket + "/.dir-usage-v1/"}
-	retained := map[string]bool{}
-	reconcile := func() error {
-		if len(retained) == 0 {
-			return nil
-		}
-		if err := s.refresh(ctx, bucket, retained); err != nil {
-			return err
-		}
-		clear(retained)
-		return nil
-	}
+	var batch []string
+	pending := 0 // includes children flushed before their directory marker
 	remove := func(key string) error {
 		i, err := plan.lookup(j, key, false)
 		if err != nil {
@@ -348,32 +342,52 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var kept ObjectInfo
-		err = s.fence(ctx, func(c context.Context) error {
-			var e error
-			kept, e = s.api.DeleteObject(c, bucket, key, ObjectOptions{cleanupToken: j.Token, cleanupBefore: j.Cutoff})
-			return e
-		})
-		if err == nil && kept.Name != "" {
-			retained[key] = false
-		}
-		if isErrObjectNotFound(err) {
+		batch = append(batch, key)
+		pending++
+		return nil
+	}
+	flush := func() error {
+		if len(batch) == 0 {
 			return nil
 		}
-		return err
+		keep := make([]bool, len(batch))
+		var workers errgroup.Group
+		workers.SetLimit(cleanupWorkers)
+		for i, key := range batch {
+			workers.Go(func() error {
+				return s.fence(ctx, func(c context.Context) error {
+					o, err := s.api.DeleteObject(c, bucket, key, ObjectOptions{cleanupToken: j.Token, cleanupBefore: j.Cutoff})
+					if isErrObjectNotFound(err) {
+						return nil
+					}
+					keep[i] = o.Name != ""
+					return err
+				})
+			})
+		}
+		if err := workers.Wait(); err != nil {
+			return err
+		}
+		retained := map[string]bool{}
+		for i, key := range batch {
+			if keep[i] {
+				retained[key] = false
+			}
+		}
+		batch = batch[:0]
+		if len(retained) > 0 {
+			return s.refresh(ctx, bucket, retained)
+		}
+		return nil
 	}
 	// Keep deletion ordered: a failed batch can safely replay from its last
 	// durable cursor. Reconcile retained new objects before publishing progress.
-	pending := 0
 	checkpoint := func() error {
-		if err := reconcile(); err != nil {
-			return err
-		}
-		if err := s.checkpointDelete(ctx, bucket, j); err != nil {
+		if err := flush(); err != nil {
 			return err
 		}
 		pending = 0
-		return nil
+		return s.checkpointDelete(ctx, bucket, j)
 	}
 	for j.Cleaned < j.Total {
 		root, err := plan.pathAt(j, j.Cleaned)
@@ -389,12 +403,15 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 					return err
 				}
 				j.Marker = o.Name
-				pending++
 				if pending >= cleanupBatchSize {
 					return checkpoint()
 				}
 				return nil
 			}); e != nil {
+				return e
+			}
+			// Never remove the directory marker ahead of a failed child.
+			if e = flush(); e != nil {
 				return e
 			}
 		}
@@ -403,7 +420,6 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 		}
 		j.Cleaned++
 		j.Marker = ""
-		pending++
 		if pending >= cleanupBatchSize || j.Cleaned == j.Total {
 			if e = checkpoint(); e != nil {
 				return e
@@ -441,8 +457,8 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 			if err := remove(k[1:]); err != nil {
 				return err
 			}
-			if len(retained) >= cleanupBatchSize {
-				return reconcile()
+			if len(batch) >= cleanupBatchSize {
+				return flush()
 			}
 			return nil
 		}); err != nil {
@@ -452,9 +468,6 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 		if err = checkpoint(); err != nil {
 			return err
 		}
-	}
-	if e = reconcile(); e != nil {
-		return e
 	}
 	return s.finishDelete(ctx, bucket, j)
 }

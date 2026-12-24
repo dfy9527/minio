@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -155,7 +156,7 @@ func TestUsageWALSegmentLimits(t *testing.T) {
 		r.Keys[i] = strings.Repeat("<", 500)
 	}
 	n := 0
-	err := splitWAL(r, func(data []byte) error {
+	err := splitUsageWAL(r.Bucket, nil, r.Keys, func(data []byte) error {
 		var records []usageRecord
 		if len(data) > walBytes || json.Unmarshal(data, &records) != nil || len(records) != 1 || len(records[0].Keys) > walKeys || !records[0].Prefix {
 			t.Fatal("invalid segment")
@@ -166,4 +167,97 @@ func TestUsageWALSegmentLimits(t *testing.T) {
 	if err != nil || n != len(r.Keys) {
 		t.Fatal(err, n)
 	}
+}
+
+type walBatchProbe struct {
+	ObjectLayer
+	ns       *nsLockMap
+	gates    atomic.Int32
+	released chan string
+	segments chan []usageRecord
+}
+
+type walGateProbe struct {
+	RWLocker
+	name     string
+	released chan string
+}
+
+func (l walGateProbe) RUnlock(c LockContext) {
+	l.RWLocker.RUnlock(c)
+	l.released <- l.name
+}
+
+func (p *walBatchProbe) NewNSLock(bucket string, paths ...string) RWLocker {
+	l := p.ns.NewNSLock(nil, bucket, paths...)
+	if _, name, ok := strings.Cut(paths[0], "/gate/"); ok {
+		p.gates.Add(1)
+		return walGateProbe{l, name, p.released}
+	}
+	return l
+}
+
+func (p *walBatchProbe) PutObject(ctx context.Context, bucket, key string, data *PutObjReader, opts ObjectOptions) (ObjectInfo, error) {
+	var records []usageRecord
+	if err := json.NewDecoder(data.Reader).Decode(&records); err != nil {
+		return ObjectInfo{}, err
+	}
+	p.segments <- records
+	return ObjectInfo{}, nil
+}
+
+func TestUsageWALBucketGateAndDedup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	p := &walBatchProbe{ns: newNSLock(false), released: make(chan string, 4), segments: make(chan []usageRecord, 4)}
+	s := newUsageSystem(p)
+	enqueue := func(bucket string, prefix bool, keys ...string) usageRequest {
+		r := usageRequest{usageRecord{bucket, keys, prefix}, make(chan usageLease, 1), make(chan struct{})}
+		s.requests <- r
+		return r
+	}
+	a := enqueue("first", false, "same", "same", "tree/")
+	b := enqueue("other", false, "same")
+	c := enqueue("first", true, "tree/")
+	go s.writeLoop(ctx)
+	wait := func(r usageRequest) string {
+		select {
+		case lease := <-r.ready:
+			if lease.err != nil || lease.id == "" {
+				t.Fatalf("no single-segment lease: %+v", lease)
+			}
+			return lease.id
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return ""
+		}
+	}
+	id := wait(a)
+	if wait(b) == id || wait(c) != id || p.gates.Load() != 2 || len(p.segments) != 2 {
+		t.Fatal("expected one independent gate and segment per bucket")
+	}
+	for range 2 {
+		records := <-p.segments
+		if records[0].Bucket == "other" {
+			continue
+		}
+		if len(records) != 2 || records[0].Prefix || !records[1].Prefix || len(records[0].Keys) != 1 || records[0].Keys[0] != "same" || len(records[1].Keys) != 1 || records[1].Keys[0] != "tree/" {
+			t.Fatalf("incorrect invalidations: %+v", records)
+		}
+	}
+	checkRelease := func(want string) {
+		select {
+		case got := <-p.released:
+			if got != want {
+				t.Fatalf("released %s instead of %s", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	close(a.done)
+	close(b.done)
+	checkRelease("other")
+	close(c.done)
+	checkRelease("first")
 }

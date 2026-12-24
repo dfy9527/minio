@@ -16,6 +16,7 @@ import (
 func (s *usageSystem) checkpoint(ctx context.Context, bucket string, force bool) error {
 	var snap *pebble.Snapshot
 	var start *usageTxn
+	var fallback bool
 	e := func() error {
 		c, unlock, e := s.lock(ctx, "publish/"+bucket, false)
 		if e != nil {
@@ -36,7 +37,8 @@ func (s *usageSystem) checkpoint(ctx context.Context, bucket string, force bool)
 		if e = start.ensure(); e != nil {
 			return e
 		}
-		if h != nil && len(h.Tail) == 0 && !start.local.fallback && len(start.manifest.Parts) == 0 {
+		fallback = start.local.fallback
+		if h != nil && len(h.Tail) == 0 && !fallback && len(start.manifest.Parts) == 0 {
 			return nil
 		}
 		snap = start.local.db.NewSnapshot()
@@ -53,10 +55,11 @@ func (s *usageSystem) checkpoint(ctx context.Context, bucket string, force bool)
 	}
 	present := map[string]bool{}
 	for _, id := range before.Base {
-		present[id] = !start.local.fallback
+		present[id] = !fallback
 	}
 	prefix := start.local.prefix
-	it, e := snap.NewIter(&pebble.IterOptions{LowerBound: []byte(prefix), UpperBound: []byte(bucket + "\x01")})
+	// Exclude the node-local completion marker at the bare prefix.
+	it, e := snap.NewIter(&pebble.IterOptions{LowerBound: []byte(prefix + "d"), UpperBound: []byte(bucket + "\x01")})
 	if e != nil {
 		return e
 	}
@@ -122,13 +125,14 @@ func (s *usageSystem) checkpoint(ctx context.Context, bucket string, force bool)
 		return errCapacityCorrupt
 	}
 	obsolete := appendCopy(h.Previous, h.Bridge)
-	if start.local.fallback {
+	if fallback {
 		obsolete = h.Base
 		h.Bridge = appendCopy(h.Bridge, h.Tail[:n])
 	} else {
 		h.Previous, h.Bridge = h.Base, h.Tail[:n]
 	}
 	h.Base, h.Tail = blocks, h.Tail[n:]
+	h.Deltas = h.retained()
 	h.Fallback = len(t.manifest.Parts) == 0
 	legacy := t.manifest.Parts
 	t.manifest.Parts = nil
@@ -137,7 +141,16 @@ func (s *usageSystem) checkpoint(ctx context.Context, bucket string, force bool)
 	if e = t.publish(); e != nil {
 		return e
 	}
-	start.local.fallback = false
+	if fallback {
+		b := start.local
+		b.Lock()
+		b.fallback = false
+		e = b.write(nil, b.head)
+		b.Unlock()
+		if e != nil {
+			return e
+		}
+	}
 	live := map[string]bool{}
 	for _, id := range appendCopy(h.Previous, h.Bridge, h.Base, h.Tail) {
 		live[id] = true

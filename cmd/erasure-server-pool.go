@@ -1143,6 +1143,11 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 }
 
 func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, prefix string) error {
+	ctx, finish, err := beginPrefixUsage(ctx, bucket, prefix)
+	if err != nil {
+		return err
+	}
+	defer finish()
 	for _, pool := range z.serverPools {
 		if _, err := pool.DeleteObject(ctx, bucket, prefix, ObjectOptions{DeletePrefix: true}); err != nil {
 			return err
@@ -1312,6 +1317,15 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	}
 	ctx = lkctx.Context()
 	defer multiDeleteLock.Unlock(lkctx)
+
+	ctx, finish, err := beginDeleteUsage(ctx, bucket, objects)
+	if err != nil {
+		for i := range derrs {
+			derrs[i] = err
+		}
+		return dobjects, derrs
+	}
+	defer finish()
 
 	dObjectsByPool := make([][]DeletedObject, len(z.serverPools))
 	dErrsByPool := make([][]error, len(z.serverPools))
@@ -2165,6 +2179,7 @@ func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, op
 		}
 		defer release()
 		ctx = locked
+		usage.invalidateHints(bucket, nil, true, "")
 		pinned, unpin, e := usage.lock(ctx, "snapshot/"+bucket, false)
 		if e != nil {
 			return e

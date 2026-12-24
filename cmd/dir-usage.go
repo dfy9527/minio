@@ -2,9 +2,6 @@ package cmd
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +22,8 @@ type usageSystem struct {
 	plans       map[string][]string
 	index       capacityIndex
 	leader      atomic.Pointer[capacityOwner]
+	hints       usageHints
+	walMarker   string // owned by the single drain loop
 }
 type usageRequest struct {
 	record usageRecord
@@ -33,6 +32,7 @@ type usageRequest struct {
 }
 type usageLease struct {
 	ctx context.Context
+	id  string
 	err error
 }
 type usageRecord struct {
@@ -73,31 +73,31 @@ func beginUsage(ctx context.Context, bucket string, prefix bool, keys ...string)
 	if s == nil || isMinioMetaBucketName(bucket) || len(keys) == 0 {
 		return ctx, func() {}, nil
 	}
-	ctx, release, err := s.lock(ctx, "gate/"+bucket, true)
-	if err != nil {
-		return ctx, nil, err
-	}
-	r := usageRequest{record: usageRecord{Bucket: bucket, Prefix: prefix, Keys: make([]string, len(keys))}, ready: make(chan usageLease, 1), done: make(chan struct{})}
+	record := usageRecord{Bucket: bucket, Prefix: prefix, Keys: make([]string, len(keys))}
 	for i, k := range keys {
-		r.record.Keys[i] = decodeDirObject(k)
+		record.Keys[i] = decodeDirObject(k)
 	}
 	if token, _ := ctx.Value(cleanupContextKey{}).(string); token != "" {
-		if err = s.checkScope(ctx, bucket, r.record.Keys, prefix, token); err != nil {
+		ctx, release, err := s.lock(ctx, "gate/"+bucket, true)
+		if err != nil {
+			return ctx, nil, err
+		}
+		if err = s.checkScope(ctx, bucket, record.Keys, prefix, token); err != nil {
 			release()
 			return ctx, nil, err
 		}
+		s.invalidateHints(bucket, record.Keys, prefix, "")
 		return ctx, release, nil
 	}
-	finish := func() { close(r.done); release() }
+	r := usageRequest{record: record, ready: make(chan usageLease, 1), done: make(chan struct{})}
 	select {
 	case s.requests <- r:
 	case <-s.stopped:
-		release()
 		return ctx, nil, context.Canceled
 	case <-ctx.Done():
-		release()
 		return ctx, nil, ctx.Err()
 	}
+	var err error
 	select {
 	case <-s.stopped:
 		err = context.Canceled
@@ -108,7 +108,16 @@ func beginUsage(ctx context.Context, bucket string, prefix bool, keys ...string)
 			op, cancel := context.WithCancel(ctx)
 			stop := context.AfterFunc(lease.ctx, cancel)
 			if lease.ctx.Err() == nil && op.Err() == nil {
-				return context.WithValue(op, usageWriteKey{}, true), func() { stop(); cancel(); finish() }, nil
+				s.invalidateHints(bucket, record.Keys, prefix, lease.id)
+				op = context.WithValue(op, usageSegmentKey{}, lease.id)
+				return context.WithValue(op, usageWriteKey{}, true), func() {
+					if prefix {
+						s.invalidateHints(bucket, nil, true, "")
+					}
+					stop()
+					cancel()
+					close(r.done)
+				}, nil
 			}
 			stop()
 			cancel()
@@ -117,7 +126,7 @@ func beginUsage(ctx context.Context, bucket string, prefix bool, keys ...string)
 	case <-ctx.Done():
 		err = ctx.Err()
 	}
-	finish()
+	close(r.done)
 	return ctx, nil, err
 }
 
@@ -156,93 +165,13 @@ func (s *usageSystem) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 		case <-s.wake:
+			// Amortize listing and manifest publication over a burst. Once
+			// there is backlog the loop above drains without waiting.
+			select {
+			case <-ctx.Done():
+			case <-time.After(100 * time.Millisecond):
+			}
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
-}
-
-func (s *usageSystem) drain(ctx context.Context) (int, error) {
-	var names []string
-	limit := errors.New("batch full")
-	err := s.walk(ctx, minioMetaBucket, usageWAL, func(o ObjectInfo) error {
-		if strings.HasPrefix(o.Name, usageWAL) {
-			names = append(names, o.Name)
-		}
-		if len(names) >= 1000 {
-			return limit
-		}
-		return nil
-	})
-	if err != nil && err != limit {
-		return 0, err
-	}
-	groups := make(map[string]map[string]bool)
-	ready := make(map[string]map[string]bool)
-	var failed error
-	// Bound the batch by distinct invalidations, not repeated overwrites.
-	count, rawCount := 0, 0
-	for _, name := range names {
-		id := strings.TrimPrefix(name, usageWAL)
-		_, release, e := s.lock(ctx, "batch/"+id, true)
-		if e != nil {
-			failed = e
-			continue
-		}
-		release()
-		data, e := readConfig(ctx, s.api, name)
-		if errors.Is(e, errConfigNotFound) {
-			continue
-		}
-		var records []usageRecord
-		if e == nil {
-			e = json.Unmarshal(data, &records)
-		}
-		if e != nil {
-			failed = e
-			continue
-		}
-		buckets := map[string]bool{}
-		for _, r := range records {
-			buckets[r.Bucket] = true
-			rawCount += len(r.Keys)
-			keys := groups[r.Bucket]
-			if keys == nil {
-				keys = make(map[string]bool)
-				groups[r.Bucket] = keys
-			}
-			before := len(keys)
-			for _, key := range r.Keys {
-				keys[key] = keys[key] || r.Prefix
-			}
-			count += len(keys) - before
-		}
-		ready[name] = buckets
-		// Keep segments whole, but bound the work even when one key is very hot.
-		if count >= capacityBatchSize || rawCount >= 4*capacityBatchSize {
-			break
-		}
-	}
-	for bucket, keys := range groups {
-		if err = s.refresh(ctx, bucket, keys); err != nil {
-			failed = err
-			for name, buckets := range ready {
-				if buckets[bucket] {
-					delete(ready, name)
-				}
-			}
-		}
-	}
-	if len(ready) > 0 {
-		if e := s.fence(ctx, func(c context.Context) error {
-			for name := range ready {
-				if e := deleteConfig(c, s.api, name); e != nil && !errors.Is(e, errConfigNotFound) {
-					return e
-				}
-			}
-			return nil
-		}); e != nil {
-			return 0, e
-		}
-	}
-	return len(ready), failed
 }

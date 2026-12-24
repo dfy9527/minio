@@ -179,6 +179,60 @@ func visibleUsage(o ObjectInfo) (usageValue, error) {
 }
 
 func (s *usageSystem) refresh(ctx context.Context, bucket string, keys map[string]bool) error {
+	return s.refreshBatch(ctx, bucket, keys, nil)
+}
+
+func (s *usageSystem) refreshBatch(ctx context.Context, bucket string, keys map[string]bool, ids map[string]string) error {
+	for key, prefix := range keys {
+		if !prefix {
+			continue
+		}
+		ids = nil
+		root := "f" + strings.TrimSuffix(key, "/") + "/"
+		if key == "" {
+			root = "f"
+		}
+		marker := root
+		for {
+			page := make(map[string]bool)
+			pin, release, err := s.lock(ctx, "snapshot/"+bucket, true)
+			if err != nil {
+				return err
+			}
+			t, err := s.open(pin, bucket)
+			if err == nil && t.manifest.Generation != "" {
+				full := errors.New("prefix page full")
+				err = t.scanFrom(root, marker, func(k string, _ usageValue) error {
+					page[k[1:]] = false
+					if len(page) == capacityBatchSize {
+						marker = k + "\x00"
+						return full
+					}
+					return nil
+				})
+				if err == full {
+					err = nil
+				}
+			}
+			release()
+			if err != nil {
+				return err
+			}
+			if len(page) == 0 {
+				break
+			}
+			if err = s.refreshKeys(ctx, bucket, page, nil); err != nil {
+				return err
+			}
+			if len(page) < capacityBatchSize {
+				break
+			}
+		}
+	}
+	return s.refreshKeys(ctx, bucket, keys, ids)
+}
+
+func (s *usageSystem) refreshKeys(ctx context.Context, bucket string, keys map[string]bool, ids map[string]string) error {
 	ctx, release, err := s.lock(ctx, "publish/"+bucket, false)
 	if err != nil {
 		return err
@@ -196,18 +250,6 @@ func (s *usageSystem) refresh(ctx context.Context, bucket string, keys map[strin
 		} // The bucket was removed.
 		return err
 	}
-	prefixes := map[string]bool{}
-	for k, prefix := range keys {
-		if prefix {
-			prefixes[strings.TrimSuffix(k, "/")+"/"] = true
-		}
-	}
-	// Seek directly to invalidated subtrees, preserving literal slashes.
-	for prefix := range prefixes {
-		if err := t.scan("f"+prefix, func(k string, v usageValue) error { keys[k[1:]] = true; return nil }); err != nil {
-			return err
-		}
-	}
 	type result struct {
 		key   string
 		value usageValue
@@ -221,8 +263,14 @@ func (s *usageSystem) refresh(ctx context.Context, bucket string, keys map[strin
 	var reads errgroup.Group
 	reads.SetLimit(8)
 	for i := range values {
+		k := values[i].key
+		if len(t.manifest.DeleteTasks) == 0 {
+			if v, ok := s.takeHint(bucket, k, ids[k]); ok {
+				values[i].value = v
+				continue
+			}
+		}
 		reads.Go(func() error {
-			k := values[i].key
 			o, e := s.api.GetObjectInfo(ctx, bucket, k, ObjectOptions{NoAuditLog: true, capacityReadOnly: true})
 			var v usageValue
 			if e == nil {
@@ -292,9 +340,35 @@ func (s *usageSystem) baseline(ctx context.Context, bucket string, empty bool) e
 	if err != nil {
 		return err
 	}
+	// This marker survives loss of the manifest. Only an explicit bucket
+	// creation may reset an initialized bucket without restoring its history.
+	marker := t.base + "initialized"
+	mark := func() error {
+		return s.fence(ctx, func(c context.Context) error {
+			return saveConfig(c, s.api, marker, []byte(t.manifest.Generation))
+		})
+	}
 	if !empty {
+		err = checkConfig(ctx, s.api, marker)
+		if err != nil && !errors.Is(err, errConfigNotFound) {
+			return err
+		}
 		if t.manifest.Generation != "" {
-			return t.ensure()
+			if e := t.ensure(); e != nil {
+				return e
+			}
+			if err != nil {
+				// Upgrade an older bucket or finish an interrupted bootstrap.
+				return mark()
+			}
+			return nil
+		}
+		if err == nil {
+			// A delayed WAL entry may refer to a bucket already removed.
+			if _, e := s.api.GetBucketInfo(ctx, bucket, BucketOptions{}); e != nil {
+				return e
+			}
+			return errCapacityCorrupt
 		}
 		// The publish lock keeps WAL replay behind initial enumeration.
 		// Concurrent writes remain logged and reconcile any listing races.
@@ -316,7 +390,9 @@ func (s *usageSystem) baseline(ctx context.Context, bucket string, empty bool) e
 		}
 	} else {
 		t.manifest = usageManifest{Index: &capacityHistory{}}
-		t.manifest.Generation = ""
 	}
-	return t.publish()
+	if err = t.publish(); err != nil {
+		return err
+	}
+	return mark()
 }

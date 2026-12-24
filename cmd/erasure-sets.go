@@ -748,6 +748,12 @@ func (s *erasureSets) GetObjectInfo(ctx context.Context, bucket, object string, 
 }
 
 func (s *erasureSets) deletePrefix(ctx context.Context, bucket string, prefix string) error {
+	// Registration errors must not be discarded by the force-delete workers.
+	ctx, finish, err := beginPrefixUsage(ctx, bucket, prefix)
+	if err != nil {
+		return err
+	}
+	defer finish()
 	var wg sync.WaitGroup
 	wg.Add(len(s.sets))
 	for _, s := range s.sets {
@@ -800,6 +806,15 @@ func (s *erasureSets) DeleteObjects(ctx context.Context, bucket string, objects 
 
 	// The result of delete objects
 	delObjects := make([]DeletedObject, len(objects))
+
+	ctx, finish, err := beginDeleteUsage(ctx, bucket, objects)
+	if err != nil {
+		for i := range delErrs {
+			delErrs[i] = err
+		}
+		return delObjects, delErrs
+	}
+	defer finish()
 
 	// A map between a set and its associated objects
 	objSetMap := make(map[int][]delObj)

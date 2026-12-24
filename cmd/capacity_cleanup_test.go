@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -13,6 +14,7 @@ import (
 // deletion failures without creating thousands of data objects.
 type cleanupTestStore struct {
 	ObjectLayer
+	mu       sync.Mutex
 	bucket   string
 	fail     string
 	calls    map[string]int
@@ -51,7 +53,9 @@ func (f *cleanupTestStore) DeleteObject(ctx context.Context, bucket, key string,
 	if f.token != "" && (opts.cleanupToken != f.token || opts.cleanupBefore != f.cutoff) {
 		return ObjectInfo{}, errors.New("missing cleanup boundary protection")
 	}
+	f.mu.Lock()
 	f.calls[key]++
+	f.mu.Unlock()
 	if key == f.fail {
 		return ObjectInfo{}, errors.New("injected cleanup interruption")
 	}

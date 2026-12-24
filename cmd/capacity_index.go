@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -35,8 +36,45 @@ type bucketIndex struct {
 type capacityHistory struct {
 	Head                         string
 	Base, Previous, Bridge, Tail []string
+	Deltas                       []capacityDelta `json:",omitempty"`
 	Last                         time.Time
 	Fallback                     bool
+}
+
+// Each publication covers a suffix of Bridge+Tail. Older manifests may
+// have an untracked prefix; never infer ancestry from block hashes alone.
+type capacityDelta struct {
+	From, To string
+	Blocks   int
+}
+
+func (h *capacityHistory) retained() []capacityDelta {
+	left, to := len(h.Bridge)+len(h.Tail), h.Head
+	i := len(h.Deltas)
+	for i > 0 {
+		d := h.Deltas[i-1]
+		if d.To != to || d.From == "" || d.Blocks <= 0 || d.Blocks > left {
+			break
+		}
+		left, to = left-d.Blocks, d.From
+		i--
+	}
+	return h.Deltas[i:]
+}
+
+func (h *capacityHistory) missing(head string) []string {
+	deltas := h.retained()
+	n := 0
+	for i := len(deltas) - 1; i >= 0; i-- {
+		n += deltas[i].Blocks
+		if deltas[i].From == head {
+			if n <= len(h.Tail) {
+				return h.Tail[len(h.Tail)-n:]
+			}
+			return appendCopy(h.Bridge[len(h.Bridge)+len(h.Tail)-n:], h.Tail)
+		}
+	}
+	return nil
 }
 
 func (i *capacityIndex) close() {
@@ -69,7 +107,18 @@ func (i *capacityIndex) bucket(bucket string) (*bucketIndex, error) {
 		i.buckets = make(map[string]*bucketIndex)
 	}
 	if i.buckets[bucket] == nil {
-		i.buckets[bucket] = &bucketIndex{db: i.db, prefix: bucket + "\x00"}
+		b := &bucketIndex{db: i.db, prefix: bucket + "\x00"}
+		// The bare bucket prefix is reserved for the local completion marker.
+		raw, closer, err := b.db.Get([]byte(b.prefix))
+		if err == nil {
+			if len(raw) > 1 && raw[0] <= 1 {
+				b.head, b.fallback = string(raw[1:]), raw[0] == 1
+			}
+			closer.Close()
+		} else if !errors.Is(err, pebble.ErrNotFound) {
+			return nil, err
+		}
+		i.buckets[bucket] = b
 	}
 	return i.buckets[bucket], nil
 }
@@ -82,7 +131,7 @@ func (s *usageSystem) setIndexPath(paths []string) error {
 	return nil
 }
 
-func (b *bucketIndex) write(rows usagePart) error {
+func (b *bucketIndex) write(rows usagePart, head string) error {
 	batch := b.db.NewBatch()
 	defer batch.Close()
 	for k, v := range rows {
@@ -104,7 +153,25 @@ func (b *bucketIndex) write(rows usagePart) error {
 			}
 		}
 	}
-	return batch.Commit(pebble.NoSync)
+	if head != "" {
+		marker := append([]byte{0}, head...)
+		if b.fallback {
+			marker[0] = 1
+		}
+		if err := batch.Set([]byte(b.prefix), marker, nil); err != nil {
+			return err
+		}
+	} else if b.head != "" {
+		// Invalidate the previous image atomically with the first partial batch.
+		if err := batch.Delete([]byte(b.prefix), nil); err != nil {
+			return err
+		}
+	}
+	if err := batch.Commit(pebble.NoSync); err != nil {
+		return err
+	}
+	b.head = head
+	return nil
 }
 
 func (t *usageTxn) ensure() error {
@@ -122,52 +189,61 @@ func (t *usageTxn) ensure() error {
 	if h != nil && h.Head != "" {
 		head = h.Head
 	}
-	if b.head == "" || b.head != head {
-		b.head = ""
-		b.fallback = false
-		restore := func(blocks []string) error {
-			if e := b.db.DeleteRange([]byte(b.prefix), []byte(t.bucket+"\x01"), pebble.NoSync); e != nil {
+	if h == nil {
+		h = &capacityHistory{}
+	}
+	if b.head != "" && b.head != head {
+		if blocks := h.missing(b.head); len(blocks) > 0 {
+			// A broken bridge can be bypassed by the newer base, but a
+			// missing tail block is required by every recovery path.
+			if e = t.replayBlocks(b, blocks, head); e != nil && len(blocks) <= len(h.Tail) {
 				return e
 			}
-			// Read-only importer for the old shared shard format.
-			for id, path := range t.manifest.Parts {
-				if len(id) < 1 {
-					return errCapacityCorrupt
-				}
-				raw, e := readConfig(t.ctx, t.sys.api, t.base+path)
-				if e != nil {
-					return e
-				}
-				var rows usagePart
-				if json.Unmarshal(raw, &rows) != nil || rows == nil {
-					return errCapacityCorrupt
-				}
-				converted := usagePart{}
-				for k, v := range rows {
-					converted[id[:1]+k] = v
-				}
-				if e = b.write(converted); e != nil {
-					return e
-				}
-			}
-			return t.replayBlocks(b, blocks)
 		}
-		if h == nil {
-			e = restore(nil)
-		} else {
-			e = restore(appendCopy(h.Base, h.Tail))
-			if e != nil && h.Fallback {
-				e = restore(appendCopy(h.Previous, h.Bridge, h.Tail))
-				b.fallback = e == nil
-			}
+	}
+	if b.head == "" || b.head != head {
+		b.fallback = false
+		e = t.restoreIndex(b, appendCopy(h.Base, h.Tail), head)
+		if e != nil && h.Fallback {
+			b.fallback = true
+			e = t.restoreIndex(b, appendCopy(h.Previous, h.Bridge, h.Tail), head)
 		}
 		if e != nil {
 			return e
 		}
-		b.head = head
 	}
 	t.local = b
 	return nil
+}
+
+func (t *usageTxn) restoreIndex(b *bucketIndex, blocks []string, head string) error {
+	// This range includes the marker, so a failed import cannot look complete.
+	if e := b.db.DeleteRange([]byte(b.prefix), []byte(t.bucket+"\x01"), pebble.NoSync); e != nil {
+		return e
+	}
+	b.head = ""
+	// Read-only importer for the old shared shard format.
+	for id, path := range t.manifest.Parts {
+		if len(id) < 1 {
+			return errCapacityCorrupt
+		}
+		raw, e := readConfig(t.ctx, t.sys.api, t.base+path)
+		if e != nil {
+			return e
+		}
+		var rows usagePart
+		if json.Unmarshal(raw, &rows) != nil || rows == nil {
+			return errCapacityCorrupt
+		}
+		converted := usagePart{}
+		for k, v := range rows {
+			converted[id[:1]+k] = v
+		}
+		if e = b.write(converted, ""); e != nil {
+			return e
+		}
+	}
+	return t.replayBlocks(b, blocks, head)
 }
 
 func appendCopy(parts ...[]string) []string {
@@ -202,11 +278,15 @@ func (t *usageTxn) get(key string) (usageValue, error) {
 }
 
 func (t *usageTxn) scan(prefix string, fn func(string, usageValue) error) error {
+	return t.scanFrom(prefix, prefix, fn)
+}
+
+func (t *usageTxn) scanFrom(prefix, marker string, fn func(string, usageValue) error) error {
 	if e := t.ensure(); e != nil {
 		return e
 	}
 	start := t.local.prefix + prefix
-	it, e := t.local.db.NewIter(&pebble.IterOptions{LowerBound: []byte(start)})
+	it, e := t.local.db.NewIter(&pebble.IterOptions{LowerBound: []byte(t.local.prefix + max(marker, "d"))})
 	if e != nil {
 		return e
 	}
@@ -226,7 +306,34 @@ func (t *usageTxn) scan(prefix string, fn func(string, usageValue) error) error 
 	return it.Error()
 }
 
+// Normalized roots do not overlap. Their pre-batch values can be read from
+// one iterator without consulting changes made for earlier targets.
+func (t *usageTxn) targetIter() (*pebble.Iterator, error) {
+	if err := t.ensure(); err != nil {
+		return nil, err
+	}
+	return t.local.db.NewIter(&pebble.IterOptions{UpperBound: []byte(t.bucket + "\x01")})
+}
+
+func (t *usageTxn) targetValue(it *pebble.Iterator, key string) (usageValue, error) {
+	var v usageValue
+	if err := t.ctx.Err(); err != nil {
+		return v, err
+	}
+	full := t.local.prefix + key
+	if !it.SeekGE([]byte(full)) || string(it.Key()) != full {
+		return v, it.Error()
+	}
+	err := json.Unmarshal(it.Value(), &v)
+	return v, err
+}
+
 func (t *usageTxn) eachTarget(j capTask, fn func(string, usageValue) error) error {
+	it, err := t.targetIter()
+	if err != nil {
+		return err
+	}
+	defer it.Close()
 	for i := 0; i < j.Total; i++ {
 		k, e := t.pathAt(j, i)
 		if e != nil {
@@ -239,7 +346,7 @@ func (t *usageTxn) eachTarget(j capTask, fn func(string, usageValue) error) erro
 				}
 			}
 		} else {
-			v, e := t.get("f" + k)
+			v, e := t.targetValue(it, "f"+k)
 			if e != nil {
 				return e
 			}
@@ -288,7 +395,7 @@ func (t *usageTxn) stageRows(bootstrap bool) error {
 	}
 	h.Tail = append(h.Tail, hash)
 	if bootstrap {
-		if e = t.local.write(t.changes); e != nil {
+		if e = t.local.write(t.changes, ""); e != nil {
 			return e
 		}
 	}
@@ -316,6 +423,7 @@ func (t *usageTxn) publish() error {
 		t.manifest.Index = h
 	}
 	stagedEnd := len(h.Tail)
+	from := cmp.Or(h.Head, t.manifest.Generation)
 	if len(t.changes) > 0 {
 		if e := t.ensure(); e != nil {
 			return e
@@ -325,10 +433,14 @@ func (t *usageTxn) publish() error {
 			return e
 		}
 		h.Tail = append(h.Tail, hash)
-		h.Head = gen
 	}
-	if h.Head == "" || t.staged > 0 {
+	if n := len(h.Tail) - stagedEnd + t.staged; n > 0 {
+		if from != "" {
+			h.Deltas = append(h.Deltas, capacityDelta{From: from, To: gen, Blocks: n})
+		}
 		h.Head = gen
+	} else {
+		h.Head = cmp.Or(from, gen)
 	}
 	if h.Last.IsZero() {
 		h.Last = UTCNow()
@@ -359,22 +471,25 @@ func (t *usageTxn) publish() error {
 	if t.local != nil && (len(t.changes) > 0 || t.staged > 0) {
 		t.local.Lock()
 		defer t.local.Unlock()
-		t.local.head = ""
 		if t.staged > 0 && t.original != "" {
-			if e = t.replayBlocks(t.local, h.Tail[stagedEnd-t.staged:stagedEnd]); e != nil {
+			blocks := h.Tail[stagedEnd-t.staged : stagedEnd]
+			if len(t.changes) == 0 {
+				return t.replayBlocks(t.local, blocks, h.Head)
+			}
+			if e = t.replayBlocks(t.local, blocks, ""); e != nil {
 				return e
 			}
 		}
-		if e = t.local.write(t.changes); e != nil {
-			return e
-		}
-		t.local.head = h.Head
+		return t.local.write(t.changes, h.Head)
 	}
 	return nil
 }
 
-func (t *usageTxn) replayBlocks(b *bucketIndex, blocks []string) error {
-	for _, hash := range blocks {
+func (t *usageTxn) replayBlocks(b *bucketIndex, blocks []string, head string) error {
+	if len(blocks) == 0 {
+		return b.write(nil, head)
+	}
+	for i, hash := range blocks {
 		raw, e := readConfig(t.ctx, t.sys.api, t.base+"index/"+hash)
 		if e != nil {
 			return e
@@ -383,7 +498,10 @@ func (t *usageTxn) replayBlocks(b *bucketIndex, blocks []string) error {
 		if blockHash(raw) != strings.TrimPrefix(hash, "delta-") || json.Unmarshal(raw, &rows) != nil || rows == nil {
 			return errCapacityCorrupt
 		}
-		if e = b.write(rows); e != nil {
+		if i == len(blocks)-1 {
+			return b.write(rows, head)
+		}
+		if e = b.write(rows, ""); e != nil {
 			return e
 		}
 	}

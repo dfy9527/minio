@@ -1267,6 +1267,7 @@ func (er erasureObjects) PutObject(ctx context.Context, bucket string, object st
 
 // putObject wrapper for erasureObjects PutObject
 func (er erasureObjects) putObject(ctx context.Context, bucket string, object string, r *PutObjReader, opts ObjectOptions) (objInfo ObjectInfo, err error) {
+	lockHere := !opts.NoLock
 	if !opts.NoAuditLog {
 		auditObjectErasureSet(ctx, "PutObject", object, &er)
 	}
@@ -1641,7 +1642,11 @@ func (er erasureObjects) putObject(ctx context.Context, bucket string, object st
 	// we are adding a new version to this object under the namespace lock, so this is the latest version.
 	fi.IsLatest = true
 
-	return fi.ToObjectInfo(bucket, object, opts.Versioned || opts.VersionSuspended), nil
+	objInfo = fi.ToObjectInfo(bucket, object, opts.Versioned || opts.VersionSuspended)
+	if lockHere {
+		rememberUsage(ctx, objInfo)
+	}
+	return objInfo, nil
 }
 
 func (er erasureObjects) deleteObjectVersion(ctx context.Context, bucket, object string, fi FileInfo, forceDelMarker bool) error {
@@ -1676,23 +1681,15 @@ func (er erasureObjects) deleteObjectVersion(ctx context.Context, bucket, object
 // into smaller bulks if some object names are found to be duplicated in the delete list, splitting
 // into smaller bulks will avoid holding twice the write lock of the duplicated object names.
 func (er erasureObjects) DeleteObjects(ctx context.Context, bucket string, objects []ObjectToDelete, opts ObjectOptions) ([]DeletedObject, []error) {
-	if activeUsage.Load() != nil && !isMinioMetaBucketName(bucket) {
-		keys := make([]string, len(objects))
-		for i, o := range objects {
-			keys[i] = o.ObjectName
+	ctx, finishUsage, usageErr := beginDeleteUsage(ctx, bucket, objects)
+	if usageErr != nil {
+		failures := make([]error, len(objects))
+		for i := range failures {
+			failures[i] = usageErr
 		}
-		var finishUsage func()
-		var e error
-		ctx, finishUsage, e = beginUsage(ctx, bucket, false, keys...)
-		if e != nil {
-			failures := make([]error, len(objects))
-			for i := range failures {
-				failures[i] = e
-			}
-			return make([]DeletedObject, len(objects)), failures
-		}
-		defer finishUsage()
+		return make([]DeletedObject, len(objects)), failures
 	}
+	defer finishUsage()
 	if !opts.NoAuditLog {
 		for _, obj := range objects {
 			auditObjectErasureSet(ctx, "DeleteObjects", obj.ObjectName, &er)
@@ -1896,7 +1893,7 @@ func (er erasureObjects) commitRenameDataDir(ctx context.Context, bucket, object
 }
 
 func (er erasureObjects) deletePrefix(ctx context.Context, bucket, prefix string) error {
-	ctx, finishUsage, usageErr := beginUsage(ctx, bucket, true, prefix)
+	ctx, finishUsage, usageErr := beginPrefixUsage(ctx, bucket, prefix)
 	if usageErr != nil {
 		return usageErr
 	}

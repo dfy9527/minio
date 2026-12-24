@@ -1094,6 +1094,7 @@ func objPartToPartErr(part ObjectPartInfo) error {
 //
 // Implements S3 compatible Complete multipart API.
 func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket string, object string, uploadID string, parts []CompletePart, opts ObjectOptions) (oi ObjectInfo, err error) {
+	lockHere := !opts.NoLock
 	if !opts.NoAuditLog {
 		auditObjectErasureSet(ctx, "CompleteMultipartUpload", object, &er)
 	}
@@ -1510,7 +1511,11 @@ func (er erasureObjects) CompleteMultipartUpload(ctx context.Context, bucket str
 	fi.IsLatest = true
 
 	// Success, return object info.
-	return fi.ToObjectInfo(bucket, object, opts.Versioned || opts.VersionSuspended), nil
+	oi = fi.ToObjectInfo(bucket, object, opts.Versioned || opts.VersionSuspended)
+	if lockHere {
+		rememberUsage(ctx, oi)
+	}
+	return oi, nil
 }
 
 // AbortMultipartUpload - aborts an ongoing multipart operation
