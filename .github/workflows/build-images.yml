@@ -21,14 +21,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24.8'
-      - name: Test and compile
+      - name: Compile MinIO
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$ARCH" == amd64 ]]; then
-            go test -race -mod=readonly ./internal/crypto -run '^TestDecrypt' -count=1
-            go test -mod=readonly ./cmd ./internal/crypto -run '^Test(Capacity.*|DirUsage.*|Plus.*|Decrypt.*|AdaptiveSelection|ParallelDecryptorDisabled|Setters)$' -count=1
-          fi
           version="${GITHUB_SHA:0:12}"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="$GITHUB_REF_NAME"; fi
           [[ "$version" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || exit 1
@@ -42,7 +38,7 @@ jobs:
         with:
           platforms: arm64
       - uses: docker/setup-buildx-action@v3
-      - name: Build, import and verify
+      - name: Build and save image
         shell: bash
         run: |
           set -euo pipefail
@@ -50,16 +46,6 @@ jobs:
           docker buildx build --platform "linux/$ARCH" -f Dockerfile.plus --provenance=false \
             -t minio-plus:latest -t "minio-plus:$VERSION" --load image
           docker save -o "$file" minio-plus:latest "minio-plus:$VERSION"
-          docker image rm minio-plus:latest "minio-plus:$VERSION"
-          docker load -i "$file"
-          test "$(docker inspect -f '{{.Architecture}}' minio-plus:latest)" = "$ARCH"
-          test "$(docker image inspect -f '{{.Id}}' minio-plus:latest)" = "$(docker image inspect -f '{{.Id}}' "minio-plus:$VERSION")"
-      - name: Check image readiness
-        run: go test -mod=readonly -tags=integration -v -count=1 -timeout=9m ./buildscripts/minio-plus -run '^TestImageReady$'
-      - name: Check multi-node S3 operations and recovery
-        if: matrix.arch == 'amd64'
-        timeout-minutes: 10
-        run: go test -mod=readonly -tags=integration -v -count=1 -timeout=9m ./buildscripts/minio-plus -run '^TestClusterRecovery$'
       - uses: actions/upload-artifact@v4
         with:
           name: image-${{ matrix.arch }}
@@ -69,8 +55,6 @@ jobs:
   package:
     needs: build
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -83,8 +67,62 @@ jobs:
           path: |
             minio-plus-linux-*.tar
             SHA256SUMS
+  test:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ubuntu-24.04
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.8'
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.arch == 'arm64'
+        with:
+          platforms: arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-${{ matrix.arch }}
+      - name: Import and verify saved image
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_SHA:0:12}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then VERSION="$GITHUB_REF_NAME"; fi
+          file="minio-plus-linux-$ARCH.tar"
+          docker load -i "$file"
+          test "$(docker inspect -f '{{.Architecture}}' minio-plus:latest)" = "$ARCH"
+          test "$(docker image inspect -f '{{.Id}}' minio-plus:latest)" = "$(docker image inspect -f '{{.Id}}' "minio-plus:$VERSION")"
+      - name: Test ZIP archive compatibility
+        if: matrix.arch == 'amd64'
+        run: go test -mod=readonly ./cmd -run '(ZIP|Zip|Archive)' -count=1
+      - name: Run existing Go tests
+        if: matrix.arch == 'amd64'
+        run: |
+          go test -race -mod=readonly ./internal/crypto -run '^TestDecrypt' -count=1
+          go test -mod=readonly ./cmd ./internal/crypto -run '^Test(Capacity.*|DirUsage.*|Plus.*|Decrypt.*|AdaptiveSelection|ParallelDecryptorDisabled|Setters)$' -count=1
+      - name: Check image readiness
+        run: go test -mod=readonly -tags=integration -v -count=1 -timeout=9m ./buildscripts/minio-plus -run '^TestImageReady$'
+      - name: Check multi-node S3 operations and recovery
+        if: matrix.arch == 'amd64'
+        timeout-minutes: 10
+        run: go test -mod=readonly -tags=integration -v -count=1 -timeout=9m ./buildscripts/minio-plus -run '^TestClusterRecovery$'
+  release:
+    needs: test
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: minio-plus
       - name: Publish release
-        if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

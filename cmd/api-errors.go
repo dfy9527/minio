@@ -454,6 +454,7 @@ const (
 	ErrCTRIVNotFound
 
 	ErrDirectoryFrozen
+	ErrAmbiguousArchivePath
 	apiErrCodeEnd // This is used only for the testing code
 )
 
@@ -682,6 +683,11 @@ var errorCodes = errorCodeMap{
 		Code:           "ServerSideEncryptionConfigurationNotFoundError",
 		Description:    "The server side encryption configuration was not found",
 		HTTPStatusCode: http.StatusNotFound,
+	},
+	ErrAmbiguousArchivePath: {
+		Code:           "XMinioAmbiguousArchivePath",
+		Description:    "Multiple archive entries match the requested path.",
+		HTTPStatusCode: http.StatusConflict,
 	},
 	ErrNoSuchKey: {
 		Code:           "NoSuchKey",
@@ -2186,6 +2192,8 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 	err = unwrapAll(err)
 
 	switch err {
+	case errAmbiguousArchivePath:
+		apiErr = ErrAmbiguousArchivePath
 	case errInvalidArgument:
 		apiErr = ErrAdminInvalidArgument
 	case errNoSuchPolicy:

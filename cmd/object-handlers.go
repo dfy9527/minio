@@ -3824,38 +3824,57 @@ func (api objectAPIHandlers) handleDecryptedZIPExtraction(ctx context.Context, o
 		fail(err)
 		return
 	}
-	a.budget = -1
-	for _, file := range z.File {
-		if file.Name != objectPath || file.FileInfo().IsDir() {
-			continue
+	// Preserve first exact match semantics before considering any aliases.
+	var file *zip.File
+	for _, f := range z.File {
+		if f.Name == objectPath && !f.FileInfo().IsDir() {
+			file = f
+			break
 		}
-		size := int64(file.UncompressedSize64)
-		if size < 0 {
-			fail(zip.ErrFormat)
-			return
-		}
-		rc, err := file.Open()
-		if err != nil {
-			fail(err)
-			return
-		}
-		defer rc.Close()
-		oi := ObjectInfo{Bucket: bucket, Name: objectPath, Size: size, ModTime: file.Modified, ContentType: mime.TypeByExtension(filepath.Ext(objectPath))}
-		if err = setObjectHeaders(ctx, w, oi, nil, ObjectOptions{}); err != nil {
-			fail(err)
-			return
-		}
-		w.Header().Del(xhttp.AcceptRanges)
-		if n, e := streamZIPEntry(w, rc, size, file.CRC32); e != nil {
-			if n == 0 {
-				fail(e)
-			} else {
-				internalLogIf(ctx, e)
+	}
+	if file == nil {
+		if m := newArchiveMatcher(objectPath); m != nil {
+			for _, f := range z.File {
+				if f.FileInfo().IsDir() || !m.match(f.Name, false) {
+					continue
+				}
+				if file != nil {
+					writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrAmbiguousArchivePath), r.URL)
+					return
+				}
+				file = f
 			}
 		}
+	}
+	if file == nil {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrNoSuchKey), r.URL)
 		return
 	}
-	writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrNoSuchKey), r.URL)
+	a.budget = -1
+	size := int64(file.UncompressedSize64)
+	if size < 0 {
+		fail(zip.ErrFormat)
+		return
+	}
+	rc, err := file.Open()
+	if err != nil {
+		fail(err)
+		return
+	}
+	defer rc.Close()
+	oi := ObjectInfo{Bucket: bucket, Name: objectPath, Size: size, ModTime: file.Modified, ContentType: mime.TypeByExtension(filepath.Ext(objectPath))}
+	if err = setObjectHeaders(ctx, w, oi, nil, ObjectOptions{}); err != nil {
+		fail(err)
+		return
+	}
+	w.Header().Del(xhttp.AcceptRanges)
+	if n, e := streamZIPEntry(w, rc, size, file.CRC32); e != nil {
+		if n == 0 {
+			fail(e)
+		} else {
+			internalLogIf(ctx, e)
+		}
+	}
 }
 
 // handleDecryptedTarExtraction 处理解密后的 TAR 文件提取

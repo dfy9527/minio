@@ -200,7 +200,7 @@ func (api objectAPIHandlers) getObjectInArchiveFileHandler(ctx context.Context, 
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
-	file, err := zipindex.FindSerialized(zipInfo, object)
+	file, err := findArchiveFile(zipInfo, object)
 	if err != nil {
 		if err == io.EOF {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrNoSuchKey), r.URL)
@@ -275,7 +275,7 @@ func (api objectAPIHandlers) getObjectInArchiveFileHandler(ctx context.Context, 
 
 // listObjectsV2InArchive generates S3 listing result ListObjectsV2Info from zip file, all parameters are already validated by the caller.
 func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, prefix, token, delimiter string, maxKeys int, startAfter string, h http.Header) (ListObjectsV2Info, error) {
-	zipPath, _, err := splitZipExtensionPath(prefix)
+	zipPath, inner, err := splitZipExtensionPath(prefix)
 	if err != nil {
 		// Return empty listing
 		return ListObjectsV2Info{}, nil
@@ -296,65 +296,74 @@ func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, 
 		return ListObjectsV2Info{}, err
 	}
 
-	files, err := zipindex.DeserializeFiles(zipInfo)
+	files, err := deserializeArchiveFiles(zipInfo)
 	if err != nil {
 		return ListObjectsV2Info{}, err
 	}
 
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].Name < files[j].Name
-	})
+	return listArchivePage(files, zipObjInfo, bucket, inner, token, delimiter, maxKeys, startAfter)
+}
 
-	var (
-		count           int
-		isTruncated     bool
-		nextToken       string
-		listObjectsInfo ListObjectsV2Info
-	)
-
-	// Always set this
-	listObjectsInfo.ContinuationToken = token
-
-	// Open and iterate through the files in the archive.
-	for _, file := range files {
-		objName := zipObjInfo.Name + archiveSeparator + file.Name
-		if objName <= startAfter || objName <= token {
+func listArchivePage(files zipindex.Files, info ObjectInfo, bucket, prefix, token, delimiter string, maxKeys int, startAfter string) (ListObjectsV2Info, error) {
+	page := ListObjectsV2Info{ContinuationToken: token}
+	if maxKeys <= 0 {
+		return page, nil
+	}
+	base := info.Name + archiveSeparator
+	m := newArchiveMatcher(prefix)
+	// A nil file represents a common prefix. Keep the exact entry's metadata
+	// when several raw names have the same display key.
+	entries := make(map[string]*zipindex.File)
+	for i := range files {
+		f := &files[i]
+		if !strings.HasPrefix(f.Name, prefix) && (m == nil || !m.match(f.Name, true)) {
 			continue
 		}
-		if strings.HasPrefix(objName, prefix) {
-			if count == maxKeys {
-				isTruncated = true
-				break
+		name, ok := archiveDisplayName(f.Name)
+		if !ok || !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		if delimiter != "" {
+			if j := strings.Index(name[len(prefix):], delimiter); j >= 0 {
+				entries[base+name[:len(prefix)+j+len(delimiter)]] = nil
+				continue
 			}
-			if delimiter != "" {
-				i := strings.Index(objName[len(prefix):], delimiter)
-				if i >= 0 {
-					commonPrefix := objName[:len(prefix)+i+1]
-					if len(listObjectsInfo.Prefixes) == 0 || commonPrefix != listObjectsInfo.Prefixes[len(listObjectsInfo.Prefixes)-1] {
-						listObjectsInfo.Prefixes = append(listObjectsInfo.Prefixes, commonPrefix)
-						count++
-					}
-					goto next
+		}
+		if _, exists := entries[base+name]; !exists || f.Name == name {
+			entries[base+name] = f
+		}
+	}
+	keys := make([]string, 0, len(entries))
+	for key := range entries {
+		if key > token && key > startAfter {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	if len(keys) > maxKeys {
+		keys = keys[:maxKeys]
+		page.IsTruncated = true
+		page.NextContinuationToken = keys[len(keys)-1]
+	}
+	for _, key := range keys {
+		f := entries[key]
+		if f == nil {
+			page.Prefixes = append(page.Prefixes, key)
+			continue
+		}
+		// Another compatible entry may itself be valid UTF-8 and therefore
+		// have a different display name. Check all raw entries before emission.
+		if name := key[len(base):]; f.Name != name {
+			lookup := newArchiveMatcher(name)
+			for i := range files {
+				if &files[i] != f && lookup.match(files[i].Name, false) {
+					return ListObjectsV2Info{}, errAmbiguousArchivePath
 				}
 			}
-			listObjectsInfo.Objects = append(listObjectsInfo.Objects, ObjectInfo{
-				Bucket:  bucket,
-				Name:    objName,
-				Size:    int64(file.UncompressedSize64),
-				ModTime: zipObjInfo.ModTime,
-			})
-			count++
 		}
-	next:
-		nextToken = objName
+		page.Objects = append(page.Objects, ObjectInfo{Bucket: bucket, Name: key, Size: int64(f.UncompressedSize64), ModTime: info.ModTime})
 	}
-
-	if isTruncated {
-		listObjectsInfo.IsTruncated = true
-		listObjectsInfo.NextContinuationToken = nextToken
-	}
-
-	return listObjectsInfo, nil
+	return page, nil
 }
 
 // getFilesFromZIPObject reads a partial stream of a zip file to build the zipindex.Files index
@@ -493,7 +502,7 @@ func (api objectAPIHandlers) headObjectInArchiveFileHandler(ctx context.Context,
 		return
 	}
 
-	file, err := zipindex.FindSerialized(zipInfo, object)
+	file, err := findArchiveFile(zipInfo, object)
 	if err != nil {
 		if err == io.EOF {
 			writeErrorResponseHeadersOnly(w, errorCodes.ToAPIErr(ErrNoSuchKey))

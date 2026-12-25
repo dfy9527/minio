@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"bufio"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -579,6 +581,44 @@ func (s *usageSystem) archiveDelete(ctx context.Context, bucket, id string) erro
 
 func (s *usageSystem) deleteLoop(ctx context.Context) { s.queueLoop(ctx, true) }
 
+const maxDeleteBody = 128 << 20
+
+func decodeDeleteRequest(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
+	// Limit the authenticated wire bytes before decompressing anything.
+	body := http.MaxBytesReader(w, r.Body, limit)
+	var wire *bufio.Reader
+	switch strings.ToLower(strings.TrimSpace(strings.Join(r.Header.Values("Content-Encoding"), ","))) {
+	case "", "identity":
+	case "gzip":
+		wire = bufio.NewReader(body)
+		z, err := gzip.NewReader(wire)
+		if err != nil {
+			return err
+		}
+		defer z.Close()
+		z.Multistream(false)
+		body = http.MaxBytesReader(w, z, limit)
+	default:
+		return errInvalidArgument
+	}
+	dec := json.NewDecoder(body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	// Require JSON EOF (including the gzip checksum), then physical EOF so
+	// another member, trailing bytes or a late payload hash error cannot pass.
+	if dec.Decode(new(any)) != io.EOF {
+		return errInvalidArgument
+	}
+	if wire != nil {
+		if _, err := wire.ReadByte(); err != io.EOF {
+			return errInvalidArgument
+		}
+	}
+	return nil
+}
+
 func (a adminAPIHandlers) CapacityDeleteHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	api, cred := validateAdminReq(ctx, w, r, policy.DataUsageInfoAdminAction)
@@ -604,9 +644,7 @@ func (a adminAPIHandlers) CapacityDeleteHandler(w http.ResponseWriter, r *http.R
 		}
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, e), r.URL)
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<20))
-	dec.DisallowUnknownFields()
-	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF || !IsValidBucketName(req.Bucket) || isMinioMetaBucketName(req.Bucket) {
+	if decodeDeleteRequest(w, r, &req, maxDeleteBody) != nil || !IsValidBucketName(req.Bucket) || isMinioMetaBucketName(req.Bucket) {
 		fail(errInvalidArgument)
 		return
 	}
