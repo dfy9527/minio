@@ -133,12 +133,8 @@ func TestCapacityCleanupResume(t *testing.T) {
 	if store.calls["a"] != 3 {
 		t.Fatalf("uncommitted root not replayed: %v", store.calls)
 	}
-	done, err := resumed.deleteTask(ctx, bucket, j.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if done.State != "done" || done.Cleaned != 3 || done.Verified != 1024 {
-		t.Fatalf("incomplete progress: %+v", done)
+	if _, err = resumed.deleteTask(ctx, bucket, j.ID); !errors.Is(err, errConfigNotFound) {
+		t.Fatalf("completed task still active: %v", err)
 	}
 	view, err := resumed.open(ctx, bucket)
 	if err != nil {
@@ -154,9 +150,8 @@ func TestCapacityCleanupResume(t *testing.T) {
 	if err = resumed.cleanDelete(ctx, bucket, j.ID); err != nil {
 		t.Fatal(err)
 	}
-	archived, err := resumed.deleteTask(ctx, bucket, j.ID)
-	if err != nil || archived.State != "done" {
-		t.Fatal(archived, err)
+	if _, err = readConfig(ctx, api, view.base+"completed/"+j.ID); !errors.Is(err, errConfigNotFound) {
+		t.Fatalf("unexpected task archive: %v", err)
 	}
 }
 

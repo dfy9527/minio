@@ -195,7 +195,7 @@ func TestCapacityLocalPerformance(t *testing.T) {
 					break
 				}
 				start = time.Now()
-				_, e = s.submitDelete(ctx, bucket, mustGetUUID(), paths[:batch])
+				_, e = s.submitDelete(ctx, bucket, paths[:batch])
 				check(e)
 				end = time.Now()
 				paths = paths[batch:]

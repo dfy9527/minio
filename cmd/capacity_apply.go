@@ -127,8 +127,6 @@ func (s *usageSystem) applyTicket(ctx context.Context, ticket deleteTicket) (boo
 		if keep.Bytes > old.Bytes || keep.Count > old.Count || keep.Count < 0 || keep.Bytes < 0 {
 			return false, errCapacityCorrupt
 		}
-		j.Bytes += old.Bytes - keep.Bytes
-		j.Files += old.Count - keep.Count
 		if old.Count == 0 {
 			continue
 		}

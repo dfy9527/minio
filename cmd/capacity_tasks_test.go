@@ -71,16 +71,16 @@ func testSharedCapacityDelete(t *testing.T, multiPool bool) {
 	drain()
 	verify("", 8, 4)
 	check(put("a/b/pending", "later"))
-	id := mustGetUUID()
 	broken := newUsageSystem(failingUsageStore{api, "/manifest"})
-	if _, err = broken.submitDelete(ctx, bucket, id, []string{"a/b/"}); err == nil {
+	if _, err = broken.submitDelete(ctx, bucket, []string{"a/b/"}); err == nil {
 		t.Fatal("expected failure")
 	}
 	verify("", 8, 4)
 	probe := &capacityProbe{ObjectLayer: api, bucket: bucket}
-	j, err := newUsageSystem(probe).submitDelete(ctx, bucket, id, []string{"a/b/", "a/b/y"})
+	j, err := newUsageSystem(probe).submitDelete(ctx, bucket, []string{"a/b/", "a/b/y"})
 	check(err)
-	if j.State != "accepted" || j.Applied != 0 || j.Bytes != 0 || probe.scanned {
+	id := j.ID
+	if j.State != "accepted" || j.Applied != 0 || probe.scanned {
 		t.Fatal(j)
 	}
 	verify("", 8, 4)
@@ -101,7 +101,7 @@ func testSharedCapacityDelete(t *testing.T, multiPool bool) {
 	check(err)
 	j, err = s.deleteTask(ctx, bucket, id)
 	check(err)
-	if j.Bytes != 12 || j.Files != 3 || probe.scanned || j.State != "cleaning" {
+	if probe.scanned || j.State != "cleaning" {
 		t.Fatal(j, probe.scanned)
 	}
 	verify("", 3, 3)
@@ -115,13 +115,8 @@ func testSharedCapacityDelete(t *testing.T, multiPool bool) {
 	verify("", 16, 5)
 	verify("a/b/", 13, 2)
 	verify("a/b/sub/", 2, 1)
-	retry, err := next.submitDelete(ctx, bucket, id, []string{"a/b/"})
-	check(err)
-	if retry.Token != j.Token {
-		t.Fatal("duplicate acceptance")
-	}
-	for _, key := range []string{"a/", "a/b/sub/", "a/b/y"} {
-		if _, err = next.submitDelete(ctx, bucket, mustGetUUID(), []string{key}); !errors.Is(err, errScopeFrozen) {
+	for _, key := range []string{"a/", "a/b/", "a/b/sub/", "a/b/y"} {
+		if _, err = next.submitDelete(ctx, bucket, []string{key}); !errors.Is(err, errScopeFrozen) {
 			t.Fatal(key, err)
 		}
 	}
@@ -148,18 +143,13 @@ func testSharedCapacityDelete(t *testing.T, multiPool bool) {
 		}
 	}
 	check(next.cleanDelete(ctx, bucket, id))
-	retry, err = next.submitDelete(ctx, bucket, id, []string{"a/b/"})
-	check(err)
-	if retry.State != "done" {
-		t.Fatal(retry)
-	}
 	drain()
 	verify("", 16, 5)
 	keys := []string{"a/b/y", "a/empty"}
 	for i := 0; i < deleteApplyBatch-1; i++ {
 		keys = append(keys, fmt.Sprintf("z/%04d", i))
 	}
-	exact, err := s.submitDelete(ctx, bucket, mustGetUUID(), keys)
+	exact, err := s.submitDelete(ctx, bucket, keys)
 	check(err)
 	more, err := next.applyDelete(ctx, bucket, exact.ID)
 	check(err)
@@ -182,6 +172,16 @@ func testSharedCapacityDelete(t *testing.T, multiPool bool) {
 	}
 	verify("", 5, 3)
 	check(next.cleanDelete(ctx, bucket, exact.ID))
+	verify("", 5, 3)
+	again, err := s.submitDelete(ctx, bucket, keys)
+	check(err)
+	if again.ID == exact.ID {
+		t.Fatal("expected a new task")
+	}
+	for more = true; more; {
+		more, err = next.applyDelete(ctx, bucket, again.ID)
+		check(err)
+	}
 	verify("", 5, 3)
 }
 
@@ -304,8 +304,8 @@ func TestCapacityResumeCursor(t *testing.T) {
 		tx, err = s.open(ctx, bucket)
 		check(err)
 		done := tx.manifest.DeleteTasks[j.ID]
-		if done.Applied != len(keys) || done.Files != 3 || done.Bytes != 9 || done.State != "cleaning" {
-			t.Fatalf("unexpected progress %d %d %d %s", done.Applied, done.Files, done.Bytes, done.State)
+		if done.Applied != len(keys) || done.State != "cleaning" {
+			t.Fatalf("unexpected apply state %d %s", done.Applied, done.State)
 		}
 		for _, prefix := range []string{"", "a/", "a//", "a//b/"} {
 			v, e := tx.directoryValue(prefix)

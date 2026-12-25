@@ -34,7 +34,6 @@ type capTask struct {
 	Cutoff                  int64
 	ID, Digest, State       string
 	Total, Applied, Cleaned int
-	Bytes, Files            int64
 	Roots                   []string `json:",omitempty"`
 	External                bool     `json:",omitempty"`
 	paths                   []string
@@ -154,32 +153,13 @@ func (s *usageSystem) deleteTask(ctx context.Context, bucket, id string) (capTas
 	}
 	j, ok := t.manifest.DeleteTasks[id]
 	if !ok {
-		j, err = s.archivedDelete(ctx, bucket, id)
-		if errors.Is(err, errConfigNotFound) {
-			return capTask{}, errInvalidArgument
-		}
-		return j, err
+		return capTask{}, errConfigNotFound
 	}
 	return j, nil
 }
 
-func (s *usageSystem) archivedDelete(ctx context.Context, bucket, id string) (capTask, error) {
-	var j capTask
-	raw, err := readConfig(ctx, s.api, bucketMetaPrefix+"/"+bucket+"/.dir-usage-v1/completed/"+id)
-	if err == nil {
-		err = json.Unmarshal(raw, &j)
-		if err == nil && (j.ID != id || j.State != "done") {
-			err = errCapacityCorrupt
-		}
-	}
-	return j, err
-}
-
-func (s *usageSystem) submitDelete(ctx context.Context, bucket, id string, keys []string) (capTask, error) {
+func (s *usageSystem) submitDelete(ctx context.Context, bucket string, keys []string) (capTask, error) {
 	var empty capTask
-	if !validDeleteID(id) {
-		return empty, errInvalidArgument
-	}
 	keys, digest, err := normalizeDeleteKeys(keys)
 	if err != nil {
 		return empty, err
@@ -193,20 +173,6 @@ func (s *usageSystem) submitDelete(ctx context.Context, bucket, id string, keys 
 	t, err := s.open(ctx, bucket)
 	if err != nil {
 		return empty, err
-	}
-	if previous, ok := t.manifest.DeleteTasks[id]; ok {
-		if previous.Digest != digest {
-			return empty, errInvalidArgument
-		}
-		return previous, nil
-	}
-	if previous, e := s.archivedDelete(ctx, bucket, id); e == nil {
-		if previous.Digest != digest {
-			return empty, errInvalidArgument
-		}
-		return previous, nil
-	} else if !errors.Is(e, errConfigNotFound) {
-		return empty, e
 	}
 	if globalBucketVersioningSys.Enabled(bucket) || globalBucketVersioningSys.Suspended(bucket) {
 		return empty, errInvalidArgument
@@ -230,7 +196,7 @@ func (s *usageSystem) submitDelete(ctx context.Context, bucket, id string, keys 
 			}
 		}
 	}
-	j := capTask{ID: id, Digest: digest, State: "accepted", Token: mustGetUUID(), External: true, Total: len(keys)}
+	j := capTask{ID: mustGetUUID(), Digest: digest, State: "accepted", Token: mustGetUUID(), External: true, Total: len(keys)}
 	before, err := s.api.GetBucketInfo(ctx, bucket, BucketOptions{})
 	if err != nil {
 		return empty, err
@@ -267,7 +233,7 @@ func (s *usageSystem) submitDelete(ctx context.Context, bucket, id string, keys 
 		t.manifest.DeleteTasks = map[string]capTask{}
 	}
 
-	t.manifest.DeleteTasks[id] = j
+	t.manifest.DeleteTasks[j.ID] = j
 	t.metadataChanged = true
 	if err = t.publish(); err != nil {
 		return empty, err
@@ -321,11 +287,14 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) (resul
 	}
 	defer release()
 	j, e := s.deleteTask(ctx, bucket, id)
+	if errors.Is(e, errConfigNotFound) {
+		return nil // A stale queue ticket is reclaimed on the next scan.
+	}
 	if e != nil {
 		return e
 	}
 	if j.State == "done" {
-		return s.archiveDelete(ctx, bucket, id)
+		return s.dropLegacyDone(ctx, bucket, id)
 	}
 	if j.State == "accepted" || j.State == "applying" {
 		return nil
@@ -579,17 +548,16 @@ func (s *usageSystem) finishDelete(ctx context.Context, bucket string, j capTask
 			}
 		}
 	}
-	j.State = "done"
-	j.Cleaned = j.Total
-	j.Roots = nil
-	j.paths = nil
-	t.manifest.DeleteTasks[j.ID] = j
+	// Retire the task atomically with the final index switch. The queue
+	// reclaims its path chunks once the task is absent from the manifest.
+	delete(t.manifest.DeleteTasks, j.ID)
 	t.metadataChanged = true
 	t.reopen = true
 	return t.publish()
 }
 
-func (s *usageSystem) archiveDelete(ctx context.Context, bucket, id string) error {
+// Older manifests could still contain a completed task during upgrade.
+func (s *usageSystem) dropLegacyDone(ctx context.Context, bucket, id string) error {
 	ctx, release, err := s.lock(ctx, "publish/"+bucket, false)
 	if err != nil {
 		return err
@@ -606,20 +574,9 @@ func (s *usageSystem) archiveDelete(ctx context.Context, bucket, id string) erro
 	if j.State != "done" {
 		return errCapacityCorrupt
 	}
-	raw, err := json.Marshal(j)
-	if err != nil {
-		return err
-	}
-	if err = saveConfig(ctx, s.api, t.base+"completed/"+id, raw); err != nil {
-		return err
-	}
 	delete(t.manifest.DeleteTasks, id)
 	t.metadataChanged = true
-	if err = t.publish(); err != nil {
-		return err
-	}
-
-	return nil
+	return t.publish()
 }
 
 func (s *usageSystem) deleteLoop(ctx context.Context) { s.queueLoop(ctx, true) }
@@ -673,8 +630,8 @@ func (a adminAPIHandlers) CapacityDeleteHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 	var req struct {
-		Bucket, RequestID, Prefix string
-		Keys                      []string
+		Bucket string
+		Keys   []string
 	}
 	fail := func(e error) {
 		if errors.Is(e, errScopeFrozen) {
@@ -700,42 +657,9 @@ func (a adminAPIHandlers) CapacityDeleteHandler(w http.ResponseWriter, r *http.R
 		fail(err)
 		return
 	}
-	var j capTask
-	var err error
-	if len(req.Keys) == 0 {
-		j, err = s.deleteTask(ctx, req.Bucket, req.RequestID)
-	} else {
-		if req.Prefix != "" && !strings.HasSuffix(req.Prefix, "/") {
-			fail(errInvalidArgument)
-			return
-		}
-		total := 0
-		for i, key := range req.Keys {
-			total += len(req.Prefix) + len(key)
-			if key == "" || total > 128<<20 {
-				fail(errInvalidArgument)
-				return
-			}
-			req.Keys[i] = req.Prefix + key
-		}
-		j, err = s.submitDelete(ctx, req.Bucket, req.RequestID, req.Keys)
-	}
-	if err != nil {
+	if _, err := s.submitDelete(ctx, req.Bucket, req.Keys); err != nil {
 		fail(err)
 		return
 	}
-	if len(req.Keys) > 0 {
-		writeSuccessResponseJSON(w, []byte(`"success"`))
-		return
-	}
-	data, err := json.Marshal(struct {
-		ID, Digest, State       string
-		Total, Applied, Cleaned int
-		Bytes, Files            int64
-	}{j.ID, j.Digest, j.State, j.Total, j.Applied, j.Cleaned, j.Bytes, j.Files})
-	if err != nil {
-		fail(err)
-		return
-	}
-	writeSuccessResponseJSON(w, data)
+	writeSuccessResponseJSON(w, []byte(`{"message":"success"}`))
 }

@@ -190,7 +190,7 @@ func TestCapacityDrainAndClean(t *testing.T) {
 	}
 	t.Logf("upload=%.1f/s drain=%.1f/s segments=%d reads=%d", n/uploaded.Sub(begin).Seconds(), n/drained.Sub(uploaded).Seconds(), c.segments.Load(), c.reads.Load())
 	start := time.Now()
-	task, e := s.submitDelete(ctx, bucket, mustGetUUID(), paths)
+	task, e := s.submitDelete(ctx, bucket, paths)
 	check(e)
 	accepted := time.Now()
 	for {
@@ -277,7 +277,7 @@ func TestCapacitySyntheticDelete(t *testing.T) {
 	}
 	check(tx.publish())
 	built := time.Now()
-	task, e := s.submitDelete(ctx, bucket, mustGetUUID(), paths)
+	task, e := s.submitDelete(ctx, bucket, paths)
 	check(e)
 	accepted := time.Now()
 	for {
@@ -292,8 +292,8 @@ func TestCapacitySyntheticDelete(t *testing.T) {
 	v, e := tx.directoryValue("")
 	check(e)
 	j := tx.manifest.DeleteTasks[task.ID]
-	if v.Count != 0 || v.Bytes != 0 || j.Files != int64(n) || j.Bytes != 64*int64(n) || j.Applied != n || j.State != "cleaning" {
-		t.Fatalf("root=%v files=%d bytes=%d state=%s", v, j.Files, j.Bytes, j.State)
+	if v.Count != 0 || v.Bytes != 0 || j.Applied != n || j.State != "cleaning" {
+		t.Fatalf("root=%v state=%s", v, j.State)
 	}
 	t.Logf("synthetic=%d build=%v accept=%v apply=%v", n, built.Sub(start), accepted.Sub(built), time.Since(accepted))
 }

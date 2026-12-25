@@ -32,7 +32,6 @@ func TestCapacityDeleteSuccessResponse(t *testing.T) {
 	if err = s.initialize(ctx, bucket, true); err != nil {
 		t.Fatal(err)
 	}
-	id := mustGetUUID()
 	signed := func(body string, encodings ...string) *http.Request {
 		t.Helper()
 		req, e := newTestRequest(http.MethodPost, adminPathPrefix+adminAPIVersionPrefix+"/directory-delete", int64(len(body)), strings.NewReader(body))
@@ -55,24 +54,19 @@ func TestCapacityDeleteSuccessResponse(t *testing.T) {
 	request := func(body string, encodings ...string) *httptest.ResponseRecorder {
 		return send(signed(body, encodings...))
 	}
-	body := `{"Bucket":"` + bucket + `","RequestID":"` + id + `","Keys":["a/file"]}`
-	for i := 0; i < 2; i++ {
-		rec := request(body)
-		if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `"success"` {
-			t.Fatalf("submission %d: status=%d body=%s", i, rec.Code, rec.Body.String())
+	body := `{"Bucket":"` + bucket + `","Keys":["a/file","photos/album/"]}`
+	rec := request(body)
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"message":"success"}` {
+		t.Fatalf("submission: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	for _, invalid := range []string{
+		`{"Bucket":"` + bucket + `","Keys":[]}`,
+		`{"Bucket":"` + bucket + `"}`,
+		`{"Bucket":"` + bucket + `","RequestID":"` + mustGetUUID() + `","Keys":["different"]}`,
+	} {
+		if r := request(invalid); r.Code != http.StatusBadRequest {
+			t.Fatalf("expected invalid request, got %d: %s", r.Code, r.Body.String())
 		}
-	}
-	rec := request(`{"Bucket":"` + bucket + `","RequestID":"` + id + `","Keys":[]}`)
-	var progress struct {
-		ID, State string
-		Total     int
-	}
-	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &progress) != nil || progress.ID != id || progress.Total != 1 {
-		t.Fatalf("query: status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	rec = request(`{"Bucket":"` + bucket + `","RequestID":"` + id + `","Keys":["different"]}`)
-	if rec.Code == http.StatusOK || strings.TrimSpace(rec.Body.String()) == `"success"` {
-		t.Fatalf("conflicting retry accepted: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	compress := func(data string) string {
 		var buf bytes.Buffer
@@ -85,12 +79,11 @@ func TestCapacityDeleteSuccessResponse(t *testing.T) {
 		}
 		return buf.String()
 	}
-	largeID := mustGetUUID()
 	keys := make([]string, 50000)
 	for i := range keys {
 		keys[i] = fmt.Sprintf("archive/2026/12/24/documents/file-%06d.pdf", i)
 	}
-	data, err := json.Marshal(map[string]any{"Bucket": bucket, "RequestID": largeID, "Keys": keys})
+	data, err := json.Marshal(map[string]any{"Bucket": bucket, "Keys": keys})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,12 +92,14 @@ func TestCapacityDeleteSuccessResponse(t *testing.T) {
 		t.Fatal("expected compressible request above 1 MiB")
 	}
 	rec = request(packed, "gzip")
-	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `"success"` {
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"message":"success"}` {
 		t.Fatalf("gzip (%d -> %d): status=%d body=%s", len(data), len(packed), rec.Code, rec.Body.String())
 	}
-	rec = request(`{"Bucket":"` + bucket + `","RequestID":"` + largeID + `","Keys":[]}`)
-	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &progress) != nil || progress.ID != largeID || progress.Total != len(keys) {
-		t.Fatalf("large query: status=%d body=%s", rec.Code, rec.Body.String())
+	if r := request(compress(`{"Bucket":"`+bucket+`","Prefix":"b/","Keys":["file"]}`), "GZip"); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected rejected prefix: %d %s", r.Code, r.Body.String())
+	}
+	if r := request(compress(`{"Bucket":"`+bucket+`","Keys":["b/file"]}`), "GZip"); r.Code != http.StatusOK {
+		t.Fatalf("full key: %d %s", r.Code, r.Body.String())
 	}
 	checkTasks := func() string {
 		t.Helper()
@@ -113,22 +108,16 @@ func TestCapacityDeleteSuccessResponse(t *testing.T) {
 			t.Fatal(err)
 		}
 		tasks := tx.manifest.DeleteTasks
-		if len(tasks) != 2 || tasks[id].Total != 1 || tasks[largeID].Total != len(keys) || tasks[largeID].Token == "" {
-			t.Fatalf("unexpected task manifest: count=%d", len(tasks))
+		for id, j := range tasks {
+			if len(tasks) == 3 && j.Total == len(keys) && j.Token != "" && validDeleteID(id) {
+				return j.Token
+			}
 		}
-		return tasks[largeID].Token
+		t.Fatalf("unexpected task manifest: count=%d", len(tasks))
+		return ""
 	}
 	token := checkTasks()
-	for _, retry := range []*http.Request{
-		signed(string(data)), signed(string(data), "identity"),
-		signed(compress(`{"Bucket":"`+bucket+`","RequestID":"`+id+`","Prefix":"a/","Keys":["file"]}`), "GZip"),
-	} {
-		if rec := send(retry); rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `"success"` || checkTasks() != token {
-			t.Fatalf("retry: status=%d body=%s", rec.Code, rec.Body.String())
-		}
-	}
-	fresh := strings.Replace(body, id, mustGetUUID(), 1)
-	fresh = strings.Replace(fresh, "a/file", "other/file", 1)
+	fresh := strings.Replace(body, "a/file", "other/file", 1)
 	z := compress(fresh)
 	for _, tc := range []struct {
 		name, body, encoding string
