@@ -304,10 +304,17 @@ func (s *usageSystem) checkpointDelete(ctx context.Context, bucket string, progr
 
 const cleanupBatchSize = 128
 const cleanupWorkers = 4
+const cleanupCheckpointBatches = 8
+const cleanupCheckpointInterval = 2 * time.Second
+
+var errCleanupPaused = errors.New("foreground upload active")
 
 // Replaying a timestamp-bounded root after a crash is safe. The object layer
 // revalidates Token under the mutation gate before every physical deletion.
-func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error {
+func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) (result error) {
+	if s.cleanupBusy(ctx) {
+		return nil
+	}
 	ctx, release, e := s.lock(ctx, "delete/"+bucket+"/"+id, false)
 	if e != nil {
 		return e
@@ -352,6 +359,9 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 		if len(batch) == 0 {
 			return nil
 		}
+		if s.cleanupBusy(ctx) {
+			return errCleanupPaused
+		}
 		keep := make([]bool, len(batch))
 		var workers errgroup.Group
 		workers.SetLimit(cleanupWorkers)
@@ -382,14 +392,38 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 		}
 		return nil
 	}
-	// Keep deletion ordered: a failed batch can safely replay from its last
-	// durable cursor. Reconcile retained new objects before publishing progress.
-	checkpoint := func() error {
+	// j can already point past a queued batch. Only completed may be published
+	// on interruption, after both deletion and retained-object reconciliation.
+	completed := j
+	unpublished := 0
+	lastCommit := time.Now()
+	commit := func() error {
+		unpublished = 0
+		if err := s.checkpointDelete(ctx, bucket, completed); err != nil {
+			return err
+		}
+		lastCommit = time.Now()
+		return nil
+	}
+	defer func() {
+		if result == errCleanupPaused {
+			result = nil // Normal yield. The queue will retry on its next round.
+		}
+		if unpublished > 0 && ctx.Err() == nil {
+			result = errors.Join(result, commit())
+		}
+	}()
+	checkpoint := func(force bool) error {
 		if err := flush(); err != nil {
 			return err
 		}
 		pending = 0
-		return s.checkpointDelete(ctx, bucket, j)
+		completed = j
+		unpublished++
+		if force || unpublished >= cleanupCheckpointBatches || time.Since(lastCommit) >= cleanupCheckpointInterval {
+			return commit()
+		}
+		return nil
 	}
 	for j.Cleaned < j.Total {
 		root, err := plan.pathAt(j, j.Cleaned)
@@ -400,13 +434,16 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 			return errCapacityCorrupt
 		}
 		if strings.HasSuffix(root, "/") {
+			if s.cleanupBusy(ctx) {
+				return errCleanupPaused
+			}
 			if e = s.walkFrom(ctx, bucket, root, j.Marker, func(o ObjectInfo) error {
 				if err := remove(o.Name); err != nil {
 					return err
 				}
 				j.Marker = o.Name
 				if pending >= cleanupBatchSize {
-					return checkpoint()
+					return checkpoint(false)
 				}
 				return nil
 			}); e != nil {
@@ -423,7 +460,7 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 		j.Cleaned++
 		j.Marker = ""
 		if pending >= cleanupBatchSize || j.Cleaned == j.Total {
-			if e = checkpoint(); e != nil {
+			if e = checkpoint(j.Cleaned == j.Total); e != nil {
 				return e
 			}
 		}
@@ -431,6 +468,9 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 	// Recheck indexed objects missed by a concurrent listing. Never hold a
 	// snapshot lock across a physical mutation.
 	if j.Verified < 1024 {
+		if s.cleanupBusy(ctx) {
+			return errCleanupPaused
+		}
 		// Open the committed index under a read pin. Pebble iterators retain
 		// their own view; release the pin before reconciling any retained objects.
 		t, err := func() (*usageTxn, error) {
@@ -467,9 +507,12 @@ func (s *usageSystem) cleanDelete(ctx context.Context, bucket, id string) error 
 			return err
 		}
 		j.Verified = 1024
-		if err = checkpoint(); err != nil {
+		if err = checkpoint(true); err != nil {
 			return err
 		}
+	}
+	if s.cleanupBusy(ctx) {
+		return errCleanupPaused
 	}
 	return s.finishDelete(ctx, bucket, j)
 }

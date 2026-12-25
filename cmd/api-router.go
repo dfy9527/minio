@@ -181,6 +181,9 @@ const (
 
 	// when provided, disables throttling via the `maxClients` middleware.
 	noThrottleS3HFlag
+
+	// Count uploads before maxClients so queued writers also defer cleanup.
+	uploadS3HFlag
 )
 
 func (h s3HFlag) has(flag s3HFlag) bool {
@@ -218,6 +221,10 @@ func s3APIMiddleware(f http.HandlerFunc, flags ...s3HFlag) http.HandlerFunc {
 	handlerName := getHandlerName(f, "objectAPIHandlers")
 
 	var handler http.HandlerFunc = func(w http.ResponseWriter, r *http.Request) {
+		if handlerFlags.has(uploadS3HFlag) && activeUsage.Load() != nil {
+			capacityForeground.Add(1)
+			defer capacityForeground.Add(-1)
+		}
 		w = &trackingResponseWriter{ResponseWriter: w}
 
 		// Wrap the actual handler with the appropriate tracing middleware.
@@ -310,11 +317,11 @@ func registerAPIRouter(router *mux.Router) {
 		// CopyObjectPart
 		router.Methods(http.MethodPut).Path("/{object:.+}").
 			HeadersRegexp(xhttp.AmzCopySource, ".*?(\\/|%2F).*?").
-			HandlerFunc(s3APIMiddleware(api.CopyObjectPartHandler)).
+			HandlerFunc(s3APIMiddleware(api.CopyObjectPartHandler, uploadS3HFlag)).
 			Queries("partNumber", "{partNumber:.*}", "uploadId", "{uploadId:.*}")
 		// PutObjectPart
 		router.Methods(http.MethodPut).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.PutObjectPartHandler, traceHdrsS3HFlag)).
+			HandlerFunc(s3APIMiddleware(api.PutObjectPartHandler, traceHdrsS3HFlag, uploadS3HFlag)).
 			Queries("partNumber", "{partNumber:.*}", "uploadId", "{uploadId:.*}")
 		// ListObjectParts
 		router.Methods(http.MethodGet).Path("/{object:.+}").
@@ -322,11 +329,11 @@ func registerAPIRouter(router *mux.Router) {
 			Queries("uploadId", "{uploadId:.*}")
 		// CompleteMultipartUpload
 		router.Methods(http.MethodPost).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.CompleteMultipartUploadHandler)).
+			HandlerFunc(s3APIMiddleware(api.CompleteMultipartUploadHandler, uploadS3HFlag)).
 			Queries("uploadId", "{uploadId:.*}")
 		// NewMultipartUpload
 		router.Methods(http.MethodPost).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.NewMultipartUploadHandler)).
+			HandlerFunc(s3APIMiddleware(api.NewMultipartUploadHandler, uploadS3HFlag)).
 			Queries("uploads", "")
 		// AbortMultipartUpload
 		router.Methods(http.MethodDelete).Path("/{object:.+}").
@@ -374,7 +381,7 @@ func registerAPIRouter(router *mux.Router) {
 		// CopyObject
 		router.Methods(http.MethodPut).Path("/{object:.+}").
 			HeadersRegexp(xhttp.AmzCopySource, ".*?(\\/|%2F).*?").
-			HandlerFunc(s3APIMiddleware(api.CopyObjectHandler))
+			HandlerFunc(s3APIMiddleware(api.CopyObjectHandler, uploadS3HFlag))
 		// PutObjectRetention
 		router.Methods(http.MethodPut).Path("/{object:.+}").
 			HandlerFunc(s3APIMiddleware(api.PutObjectRetentionHandler)).
@@ -387,7 +394,7 @@ func registerAPIRouter(router *mux.Router) {
 		// PutObject with auto-extract support for zip
 		router.Methods(http.MethodPut).Path("/{object:.+}").
 			HeadersRegexp(xhttp.AmzSnowballExtract, "true").
-			HandlerFunc(s3APIMiddleware(api.PutObjectExtractHandler, traceHdrsS3HFlag))
+			HandlerFunc(s3APIMiddleware(api.PutObjectExtractHandler, traceHdrsS3HFlag, uploadS3HFlag))
 
 		// AppendObject to be rejected
 		router.Methods(http.MethodPut).Path("/{object:.+}").
@@ -396,7 +403,7 @@ func registerAPIRouter(router *mux.Router) {
 
 		// PutObject
 		router.Methods(http.MethodPut).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.PutObjectHandler, traceHdrsS3HFlag))
+			HandlerFunc(s3APIMiddleware(api.PutObjectHandler, traceHdrsS3HFlag, uploadS3HFlag))
 
 		// DeleteObject
 		router.Methods(http.MethodDelete).Path("/{object:.+}").
@@ -575,7 +582,7 @@ func registerAPIRouter(router *mux.Router) {
 			MatcherFunc(func(r *http.Request, _ *mux.RouteMatch) bool {
 				return isRequestPostPolicySignatureV4(r)
 			}).
-			HandlerFunc(s3APIMiddleware(api.PostPolicyBucketHandler, traceHdrsS3HFlag))
+			HandlerFunc(s3APIMiddleware(api.PostPolicyBucketHandler, traceHdrsS3HFlag, uploadS3HFlag))
 		// DeleteMultipleObjects
 		router.Methods(http.MethodPost).
 			HandlerFunc(s3APIMiddleware(api.DeleteMultipleObjectsHandler)).

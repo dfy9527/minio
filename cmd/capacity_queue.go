@@ -64,6 +64,11 @@ func (s *usageSystem) scanTickets(ctx context.Context, clean bool, apply func(co
 		return false, err
 	}
 	for _, name := range names {
+		// Yield only the physical queue. Logical deductions must keep up even
+		// when uploads never stop; empty queues need no peer status request.
+		if clean && s.cleanupBusy(ctx) {
+			break
+		}
 		f := strings.Split(strings.TrimPrefix(name, deleteQueue), "/")
 		if len(f) != 4 || !IsValidBucketName(f[0]) || isMinioMetaBucketName(f[0]) || !validDeleteID(f[1]) || !validDeleteID(f[2]) {
 			failed = errCapacityCorrupt

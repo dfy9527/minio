@@ -7,9 +7,58 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 type failedAckStore struct{ ObjectLayer }
+
+func TestCapacityBusySegmentDoesNotBlockReady(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	api, roots, err := prepareErasure(ctx, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer removeRoots(roots)
+	defer api.Shutdown(ctx)
+	const bucket = "capacity-busy"
+	if err = api.MakeBucket(ctx, bucket, MakeBucketOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s := newUsageSystem(api)
+	defer s.index.close()
+	if err = s.initialize(ctx, bucket, true); err != nil {
+		t.Fatal(err)
+	}
+	_, unlock, err := s.lock(ctx, "batch/busy", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+	for _, id := range []string{"busy", "ready"} {
+		data, _ := json.Marshal([]usageRecord{{Bucket: bucket, Keys: []string{id}}})
+		if err = saveConfig(ctx, api, usageWAL+id, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []int{1, 0} {
+		if n, e := s.drain(ctx); e != nil || n != want {
+			t.Fatalf("drain while locked: got %d, %v; want %d", n, e, want)
+		}
+	}
+	if _, err = readConfig(ctx, api, usageWAL+"busy"); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	unlock = nil
+	if n, e := s.drain(ctx); e != nil || n != 1 {
+		t.Fatalf("drain after release: got %d, %v", n, e)
+	}
+}
 
 func (s failedAckStore) DeleteObjects(_ context.Context, _ string, keys []ObjectToDelete, _ ObjectOptions) ([]DeletedObject, []error) {
 	errs := make([]error, len(keys))

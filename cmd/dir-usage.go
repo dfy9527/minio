@@ -89,6 +89,10 @@ func beginUsage(ctx context.Context, bucket string, prefix bool, keys ...string)
 		s.invalidateHints(bucket, record.Keys, prefix, "")
 		return ctx, release, nil
 	}
+	// Include requests waiting for queue space. Consumption of persisted WAL
+	// does not count as foreground work.
+	capacityForeground.Add(1)
+	defer capacityForeground.Add(-1)
 	r := usageRequest{record: record, ready: make(chan usageLease, 1), done: make(chan struct{})}
 	select {
 	case s.requests <- r:
@@ -159,7 +163,9 @@ func (s *usageSystem) run(ctx context.Context) {
 		if err != nil {
 			scannerLogIf(ctx, err)
 		}
-		if n > 0 && err == nil {
+		// A full page may contain only busy segments. Finish this pass before
+		// waiting, but never spin on an all-busy set after wraparound.
+		if (n > 0 || s.walMarker != "") && err == nil {
 			continue
 		}
 		select {

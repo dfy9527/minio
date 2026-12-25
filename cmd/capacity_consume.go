@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 )
@@ -97,11 +98,22 @@ type usageSegment struct {
 }
 
 func (s *usageSystem) readSegment(ctx context.Context, name string) ([]usageRecord, error) {
-	_, release, err := s.lock(ctx, "batch/"+strings.TrimPrefix(name, usageWAL), true)
+	// Try a single distributed quorum round. A failed probe never authorizes
+	// reading or acknowledging the segment; the next pass will retry it.
+	l := s.api.NewNSLock(minioMetaBucket, "dir-usage/v1/locks/batch/"+strings.TrimPrefix(name, usageWAL))
+	budget := 5 * time.Millisecond
+	if globalIsDistErasure {
+		budget = time.Second
+	}
+	probe := newDynamicTimeoutWithOpts(dynamicTimeoutOpts{timeout: budget, minimum: budget, retryInterval: -1})
+	c, err := l.GetRLock(ctx, probe)
 	if err != nil {
+		if errors.Is(err, OperationTimedOut{}) {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
-	release()
+	l.RUnlock(c)
 	data, err := readConfig(ctx, s.api, name)
 	if errors.Is(err, errConfigNotFound) {
 		return nil, nil
