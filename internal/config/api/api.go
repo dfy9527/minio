@@ -89,7 +89,6 @@ const (
 // DefaultKVS - default storage class config
 var (
 	DefaultKVS = config.KVS{
-		{Key: "batch_get_max_objects", Value: "1000"},
 		{Key: "batch_get_workers", Value: "16"},
 		{Key: "batch_get_node_workers", Value: "64"},
 		{Key: "batch_get_buffer_mib", Value: "8"},
@@ -174,7 +173,6 @@ var (
 
 // BatchGetConfig controls the batch reader independently of ordinary GETs.
 type BatchGetConfig struct {
-	MaxObjects    int `json:"batch_get_max_objects"`
 	Workers       int `json:"batch_get_workers"`
 	NodeWorkers   int `json:"batch_get_node_workers"`
 	BufferMiB     int `json:"batch_get_buffer_mib"`
@@ -256,7 +254,6 @@ func LookupConfig(kvs config.KVS) (cfg Config, err error) {
 
 	// Check environment variables parameters
 	for key, dst := range map[string]*int{
-		"batch_get_max_objects":     &cfg.MaxObjects,
 		"batch_get_workers":         &cfg.Workers,
 		"batch_get_node_workers":    &cfg.NodeWorkers,
 		"batch_get_buffer_mib":      &cfg.BufferMiB,
@@ -270,7 +267,7 @@ func LookupConfig(kvs config.KVS) (cfg Config, err error) {
 		}
 		*dst = value
 	}
-	if cfg.FlushKiB > math.MaxInt/1024 || cfg.MaxObjects > math.MaxInt32/6148 {
+	if cfg.FlushKiB > math.MaxInt/1024 {
 		return cfg, errors.New("batch get settings exceed addressable size")
 	}
 

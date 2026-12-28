@@ -21,7 +21,7 @@ import (
 )
 
 func batchTestRequest() *batchGetRequest {
-	return &batchGetRequest{batchGetLimits: newBatchGetLimits(api.BatchGetConfig{MaxObjects: 1000, Workers: 4, NodeWorkers: 4, BufferMiB: 1, NodeBufferMiB: 2, FlushKiB: 1, FlushMS: 2}, nil)}
+	return &batchGetRequest{batchGetLimits: newBatchGetLimits(api.BatchGetConfig{Workers: 4, NodeWorkers: 4, BufferMiB: 1, NodeBufferMiB: 2, FlushKiB: 1, FlushMS: 2}, nil)}
 }
 
 func checkBatchFrames(t *testing.T, body []byte, want map[uint32]string) {
@@ -112,8 +112,13 @@ func TestBatchGetHandler(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkBatchFrames(t, run(`["empty","a"]`, true, false).Body.Bytes(), map[uint32]string{1: "abc"})
+		many := run("["+strings.Repeat(`"missing",`, 1000)+`"missing"]`, false, false)
+		if many.Code != http.StatusOK {
+			t.Fatalf("large batch rejected: %d", many.Code)
+		}
+		checkBatchFrames(t, many.Body.Bytes(), nil)
 		testBatchGetReopen(t, bucket)
-		for _, w := range []*httptest.ResponseRecorder{run(`["a"]`, false, true), run("[]", false, false), run("["+strings.Repeat(`"a",`, 1000)+`"a"]`, false, false), run(`[1]`, false, false), run(`["../key"]`, false, false)} {
+		for _, w := range []*httptest.ResponseRecorder{run(`["a"]`, false, true), run("[]", false, false), run(`[1]`, false, false), run(`["../key"]`, false, false)} {
 			if w.Code < 400 || strings.HasPrefix(w.Body.String(), "BGET") {
 				t.Fatalf("bad request accepted: %d %q", w.Code, w.Body.String())
 			}

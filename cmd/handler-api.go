@@ -113,7 +113,7 @@ func (t *apiConfig) init(cfg api.Config, setDriveCounts []int, legacy bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if cfg.BatchGetConfig.MaxObjects > 0 {
+	if cfg.BatchGetConfig.Workers > 0 {
 		t.batchGet = newBatchGetLimits(cfg.BatchGetConfig, t.batchGet)
 	}
 	clusterDeadline := cfg.ClusterDeadline

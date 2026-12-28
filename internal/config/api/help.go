@@ -26,7 +26,6 @@ var (
 
 	// Help holds configuration keys and their default values for api subsystem.
 	Help = config.HelpKVS{
-		{Key: "batch_get_max_objects", Description: "maximum objects per batch" + defaultHelpPostfix("batch_get_max_objects"), Optional: true, Type: "number"},
 		{Key: "batch_get_workers", Description: "read workers per batch" + defaultHelpPostfix("batch_get_workers"), Optional: true, Type: "number"},
 		{Key: "batch_get_node_workers", Description: "concurrent batch reads per node" + defaultHelpPostfix("batch_get_node_workers"), Optional: true, Type: "number"},
 		{Key: "batch_get_buffer_mib", Description: "file buffer per batch in MiB" + defaultHelpPostfix("batch_get_buffer_mib"), Optional: true, Type: "number"},

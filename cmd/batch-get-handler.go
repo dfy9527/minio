@@ -27,7 +27,7 @@ func (api objectAPIHandlers) BatchGetHandler(w http.ResponseWriter, r *http.Requ
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL)
 		return
 	}
-	keys, code := parseBatchGet(ctx, r, limits.MaxObjects)
+	keys, code := parseBatchGet(ctx, r)
 	if code != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
 		return
@@ -39,7 +39,7 @@ func (api objectAPIHandlers) BatchGetHandler(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-func parseBatchGet(ctx context.Context, r *http.Request, maxObjects int) ([]string, APIErrorCode) {
+func parseBatchGet(ctx context.Context, r *http.Request) ([]string, APIErrorCode) {
 	bucket := logger.GetReqInfo(ctx).BucketName
 	if !IsValidBucketName(bucket) || isMinioMetaBucketName(bucket) {
 		return nil, ErrInvalidBucketName
@@ -65,17 +65,13 @@ func parseBatchGet(ctx context.Context, r *http.Request, maxObjects int) ([]stri
 		r.Header.Get(xhttp.AmzCopySource) != "" || crypto.SSECopy.IsRequested(r.Header) || r.Header.Get(xhttp.MinIOSourceReplicationRequest) != "" {
 		return nil, ErrInvalidRequest
 	}
-	// Allow a fully JSON-escaped 1024-byte key per entry.
-	limit := int64(maxObjects)*6148 + 2
-	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		return nil, toAPIErrorCode(ctx, err)
 	}
-	if int64(len(body)) > limit {
-		return nil, ErrEntityTooLarge
-	}
+
 	var keys []string
-	if !utf8.Valid(body) || json.Unmarshal(body, &keys) != nil || len(keys) == 0 || len(keys) > maxObjects {
+	if !utf8.Valid(body) || json.Unmarshal(body, &keys) != nil || len(keys) == 0 {
 		return nil, ErrMalformedJSON
 	}
 	for _, key := range keys {
