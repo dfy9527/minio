@@ -577,6 +577,8 @@ func registerAPIRouter(router *mux.Router) {
 		// HeadBucket
 		router.Methods(http.MethodHead).
 			HandlerFunc(s3APIMiddleware(api.HeadBucketHandler))
+		router.Methods(http.MethodPost).Queries("batch-get", "").
+			HandlerFunc(s3APIMiddleware(api.BatchGetHandler, traceHdrsS3HFlag, noGZS3HFlag))
 		// PostPolicy
 		router.Methods(http.MethodPost).
 			MatcherFunc(func(r *http.Request, _ *mux.RouteMatch) bool {

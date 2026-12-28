@@ -478,28 +478,9 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 	objInfo := gr.ObjInfo
 
 	if !proxy.Proxy { // apply lifecycle rules only for local requests
-		// Automatically remove the object/version if an expiry lifecycle rule can be applied
-		if lc, err := globalLifecycleSys.Get(bucket); err == nil {
-			rcfg, err := globalBucketObjectLockSys.Get(bucket)
-			if err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				return
-			}
-			replcfg, err := getReplicationConfig(ctx, bucket)
-			if err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				return
-			}
-			event := evalActionFromLifecycle(ctx, *lc, rcfg, replcfg, objInfo)
-			if event.Action.Delete() {
-				// apply whatever the expiry rule is.
-				applyExpiryRule(event, lcEventSrc_s3GetObject, objInfo)
-				if !event.Action.DeleteRestored() {
-					// If the ILM action is not on restored object return error.
-					writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrNoSuchKey), r.URL)
-					return
-				}
-			}
+		if apiErr := checkGetObjectLifecycle(ctx, bucket, objInfo); apiErr.Code != "" {
+			writeErrorResponse(ctx, w, apiErr, r.URL)
+			return
 		}
 
 		QueueReplicationHeal(ctx, bucket, gr.ObjInfo, 0)
@@ -4016,4 +3997,29 @@ func parseTarNumeric(b []byte) int64 {
 // parseTarTime 解析 tar header 中的 octal 时间戳
 func parseTarTime(buf []byte) time.Time {
 	return time.Unix(parseTarNumeric(buf), 0)
+}
+
+func checkGetObjectLifecycle(ctx context.Context, bucket string, objInfo ObjectInfo) APIError {
+	// Automatically remove the object/version if an expiry lifecycle rule can be applied
+	if lc, err := globalLifecycleSys.Get(bucket); err == nil {
+		rcfg, err := globalBucketObjectLockSys.Get(bucket)
+		if err != nil {
+			return toAPIError(ctx, err)
+		}
+		replcfg, err := getReplicationConfig(ctx, bucket)
+		if err != nil {
+			return toAPIError(ctx, err)
+		}
+		event := evalActionFromLifecycle(ctx, *lc, rcfg, replcfg, objInfo)
+		if event.Action.Delete() {
+			// apply whatever the expiry rule is.
+			applyExpiryRule(event, lcEventSrc_s3GetObject, objInfo)
+			if !event.Action.DeleteRestored() {
+				// If the ILM action is not on restored object return error.
+				return errorCodes.ToAPIErr(ErrNoSuchKey)
+			}
+		}
+	}
+
+	return APIError{}
 }

@@ -89,6 +89,13 @@ const (
 // DefaultKVS - default storage class config
 var (
 	DefaultKVS = config.KVS{
+		{Key: "batch_get_max_objects", Value: "1000"},
+		{Key: "batch_get_workers", Value: "16"},
+		{Key: "batch_get_node_workers", Value: "64"},
+		{Key: "batch_get_buffer_mib", Value: "8"},
+		{Key: "batch_get_node_buffer_mib", Value: "64"},
+		{Key: "batch_get_flush_kib", Value: "64"},
+		{Key: "batch_get_flush_ms", Value: "2"},
 		config.KV{
 			Key:   apiRequestsMax,
 			Value: "0",
@@ -165,8 +172,20 @@ var (
 	}
 )
 
-// Config storage class configuration
+// BatchGetConfig controls the batch reader independently of ordinary GETs.
+type BatchGetConfig struct {
+	MaxObjects    int `json:"batch_get_max_objects"`
+	Workers       int `json:"batch_get_workers"`
+	NodeWorkers   int `json:"batch_get_node_workers"`
+	BufferMiB     int `json:"batch_get_buffer_mib"`
+	NodeBufferMiB int `json:"batch_get_node_buffer_mib"`
+	FlushKiB      int `json:"batch_get_flush_kib"`
+	FlushMS       int `json:"batch_get_flush_ms"`
+}
+
+// Config contains API subsystem settings.
 type Config struct {
+	BatchGetConfig
 	RequestsMax                 int           `json:"requests_max"`
 	ClusterDeadline             time.Duration `json:"cluster_deadline"`
 	CorsAllowOrigin             []string      `json:"cors_allow_origin"`
@@ -236,6 +255,25 @@ func LookupConfig(kvs config.KVS) (cfg Config, err error) {
 	}
 
 	// Check environment variables parameters
+	for key, dst := range map[string]*int{
+		"batch_get_max_objects":     &cfg.MaxObjects,
+		"batch_get_workers":         &cfg.Workers,
+		"batch_get_node_workers":    &cfg.NodeWorkers,
+		"batch_get_buffer_mib":      &cfg.BufferMiB,
+		"batch_get_node_buffer_mib": &cfg.NodeBufferMiB,
+		"batch_get_flush_kib":       &cfg.FlushKiB,
+		"batch_get_flush_ms":        &cfg.FlushMS,
+	} {
+		value, e := strconv.Atoi(env.Get("MINIO_API_"+strings.ToUpper(key), kvs.GetWithDefault(key, DefaultKVS)))
+		if e != nil || value <= 0 || value > math.MaxInt32 {
+			return cfg, fmt.Errorf("invalid API %s value", key)
+		}
+		*dst = value
+	}
+	if cfg.FlushKiB > math.MaxInt/1024 || cfg.MaxObjects > math.MaxInt32/6148 {
+		return cfg, errors.New("batch get settings exceed addressable size")
+	}
+
 	requestsMax, err := strconv.Atoi(env.Get(EnvAPIRequestsMax, kvs.GetWithDefault(apiRequestsMax, DefaultKVS)))
 	if err != nil {
 		return cfg, err

@@ -38,7 +38,8 @@ import (
 )
 
 type apiConfig struct {
-	mu sync.RWMutex
+	batchGet *batchGetLimits
+	mu       sync.RWMutex
 
 	requestsPool           chan struct{}
 	clusterDeadline        time.Duration
@@ -112,6 +113,9 @@ func (t *apiConfig) init(cfg api.Config, setDriveCounts []int, legacy bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	if cfg.BatchGetConfig.MaxObjects > 0 {
+		t.batchGet = newBatchGetLimits(cfg.BatchGetConfig, t.batchGet)
+	}
 	clusterDeadline := cfg.ClusterDeadline
 	if clusterDeadline == 0 {
 		clusterDeadline = 10 * time.Second
