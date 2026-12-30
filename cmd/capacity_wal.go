@@ -10,7 +10,7 @@ import (
 
 const (
 	walWorkers = 4
-	walWindow  = time.Millisecond
+	walWindow  = 3 * time.Millisecond
 	walKeys    = 1000
 	walBytes   = 1 << 20
 )
@@ -215,6 +215,12 @@ func (s *usageSystem) register(ctx context.Context, b *walBatch) {
 			<-r.done
 		}
 		release()
+		if id != "" && s.leader.Load() != nil {
+			select {
+			case s.walReady <- usageWAL + id:
+			default:
+			}
+		}
 		s.signal()
 	}()
 }

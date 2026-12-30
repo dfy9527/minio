@@ -14,6 +14,7 @@ var enableUsage atomic.Bool
 
 type usageSystem struct {
 	api         ObjectLayer
+	handoff     chan capacityHandoff
 	deleteReady chan deleteTicket
 	requests    chan usageRequest
 	stopped     chan struct{}
@@ -22,7 +23,10 @@ type usageSystem struct {
 	plans       map[string][]string
 	index       capacityIndex
 	leader      atomic.Pointer[capacityOwner]
+	recovering  atomic.Pointer[capacityOwner]
 	hints       usageHints
+	walReady    chan string
+	walSweep    time.Time
 	walMarker   string // owned by the single drain loop
 }
 type usageRequest struct {
@@ -42,7 +46,11 @@ type usageRecord struct {
 }
 
 func newUsageSystem(api ObjectLayer) *usageSystem {
-	return &usageSystem{api: api, stopped: make(chan struct{}), deleteReady: make(chan deleteTicket, 256), requests: make(chan usageRequest, 1024), wake: make(chan struct{}, 1)}
+	return &usageSystem{
+		api: api, stopped: make(chan struct{}), handoff: make(chan capacityHandoff),
+		walReady: make(chan string, 1024), deleteReady: make(chan deleteTicket, 256),
+		requests: make(chan usageRequest, 1024), wake: make(chan struct{}, 1),
+	}
 }
 func (s *usageSystem) signal() {
 	select {
@@ -159,13 +167,13 @@ func (s *usageSystem) walkFrom(ctx context.Context, bucket, prefix, marker strin
 
 func (s *usageSystem) run(ctx context.Context) {
 	for ctx.Err() == nil {
-		n, err := s.drain(ctx)
+		_, err := s.consumeReady(ctx)
 		if err != nil {
 			scannerLogIf(ctx, err)
 		}
 		// A full page may contain only busy segments. Finish this pass before
 		// waiting, but never spin on an all-busy set after wraparound.
-		if (n > 0 || s.walMarker != "") && err == nil {
+		if (len(s.walReady) >= capacityBatchSize || s.walMarker != "") && err == nil {
 			continue
 		}
 		select {

@@ -43,7 +43,7 @@ func TestCapacityCompare(t *testing.T) {
 	if mode != "native" && mode != "on" {
 		t.Skip("opt-in local disk test")
 	}
-	for _, tc := range []struct{ size, workers, n, keys int }{{1024, 1, 80, 80}, {1024, 16, 512, 512}, {65536, 16, 256, 256}, {1048576, 8, 64, 64}, {1024, 16, 256, 16}} {
+	for _, tc := range []struct{ size, workers, n, keys int }{{1, 16, 1024, 1024}, {1024, 1, 80, 80}, {1024, 16, 512, 512}, {65536, 16, 256, 256}, {1048576, 8, 64, 64}, {1024, 16, 256, 16}} {
 		t.Run(fmt.Sprintf("%d-%d-%d", tc.size, tc.workers, tc.keys), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 			defer cancel()
@@ -69,9 +69,11 @@ func TestCapacityCompare(t *testing.T) {
 				check(s.initialize(ctx, bucket, true))
 				term, e := s.claim(ctx)
 				check(e)
+				owner := term.Value(capacityTermKey{}).(capacityOwner)
+				s.leader.Store(&owner)
 				activeUsage.Store(s)
 				var jobs errgroup.Group
-				for _, fn := range []func(context.Context){s.writeLoop, s.run, s.applyLoop, s.deleteLoop, s.snapshotLoop} {
+				for _, fn := range []func(context.Context){s.writeLoop, s.run, s.applyLoop, s.deleteLoop} {
 					jobs.Go(func() error { fn(term); return nil })
 				}
 				defer func() { cancel(); jobs.Wait() }()

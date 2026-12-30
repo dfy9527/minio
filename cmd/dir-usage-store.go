@@ -11,9 +11,10 @@ import (
 )
 
 // Only the manifest is overwritten. Readers hold the snapshot lock.
-// A WAL segment is acknowledged only after all its snapshots are durable.
+// The small shared head and synced local rows precede WAL acknowledgement.
 type usageManifest struct {
 	Generation  string
+	LocalHead   string `json:",omitempty"`
 	UpdatedAt   time.Time
 	Parts       map[string]string  `json:",omitempty"` // migration only
 	Index       *capacityHistory   `json:",omitempty"`
@@ -55,6 +56,8 @@ type usageTxn struct {
 	local           *bucketIndex
 	original        string
 	staged          int
+	scratch         bool
+	rebuilt         bool
 	metadataChanged bool
 	reopen          bool
 }
@@ -71,6 +74,14 @@ func (s *usageSystem) open(ctx context.Context, bucket string) (*usageTxn, error
 	}
 	if err = json.Unmarshal(data, &t.manifest); err != nil {
 		return nil, err
+	}
+	// Older binaries reject manifests with neither Parts nor Index rather
+	// than treating a new local-only generation as an empty shared image.
+	if t.manifest.LocalHead != "" {
+		if t.manifest.Index != nil || t.manifest.Parts != nil {
+			return nil, errCapacityCorrupt
+		}
+		t.manifest.Index = &capacityHistory{Head: t.manifest.LocalHead, Local: true}
 	}
 	t.original = t.manifest.Generation
 	if t.manifest.Generation == "" || (t.manifest.Parts == nil && t.manifest.Index == nil) {
@@ -357,6 +368,11 @@ func (s *usageSystem) baseline(ctx context.Context, bucket string, empty bool) e
 			if e := t.ensure(); e != nil {
 				return e
 			}
+			if t.rebuilt {
+				if e := t.publish(); e != nil {
+					return e
+				}
+			}
 			if err != nil {
 				// Upgrade an older bucket or finish an interrupted bootstrap.
 				return mark()
@@ -389,6 +405,7 @@ func (s *usageSystem) baseline(ctx context.Context, bucket string, empty bool) e
 			return err
 		}
 	} else {
+		t.original = ""
 		t.manifest = usageManifest{Index: &capacityHistory{}}
 	}
 	if err = t.publish(); err != nil {

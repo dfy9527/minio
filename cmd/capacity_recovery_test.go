@@ -76,6 +76,7 @@ func TestCapacityLateSkewedReplacement(t *testing.T) {
 	check(tx.publish())
 	check(s.refresh(ctx, bucket, map[string]bool{"a/b/late": false, "a/b/new": false, "a/b/gone": false}))
 	delete(store.retained, "a/b/gone")
+	check(s.checkpoint(ctx, bucket))
 	// Recover after the WAL was consumed but before final publication.
 	next := newUsageSystem(store)
 	defer next.index.close()

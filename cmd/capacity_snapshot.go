@@ -3,96 +3,73 @@ package cmd
 import (
 	"context"
 	"encoding/json"
-	"slices"
+	"fmt"
 	"strings"
-	"time"
 
 	"github.com/cockroachdb/pebble"
 )
 
-// Logical checkpoints are per bucket so one bucket's restore cannot replace
-// another bucket. Capture the Pebble snapshot under publish, then release
-// the lock while uploading immutable chunks.
-func (s *usageSystem) checkpoint(ctx context.Context, bucket string, force bool) error {
-	var snap *pebble.Snapshot
-	var start *usageTxn
-	var fallback bool
-	e := func() error {
-		c, unlock, e := s.lock(ctx, "publish/"+bucket, false)
-		if e != nil {
-			return e
-		}
-		defer unlock()
-		start, e = s.open(c, bucket)
-		if e != nil {
-			return e
-		}
-		if start.manifest.Generation == "" {
-			return nil
-		}
-		h := start.manifest.Index
-		if h != nil && len(start.manifest.Parts) == 0 && !force && len(h.Tail) < 128 && time.Since(h.Last) < 10*time.Minute {
-			return nil
-		}
-		if e = start.ensure(); e != nil {
-			return e
-		}
-		fallback = start.local.fallback
-		if h != nil && len(h.Tail) == 0 && !fallback && len(start.manifest.Parts) == 0 {
-			return nil
-		}
-		snap = start.local.db.NewSnapshot()
-		return nil
-	}()
-	if e != nil || snap == nil {
+// A planned handoff exports one consistent logical Pebble snapshot per bucket.
+// Fixed slots are reused. Only a completed, matching descriptor is trusted;
+// interruption, corruption or a newer mutation falls back to listing objects.
+type capacityTransfer struct {
+	Head   string
+	Hashes []string
+}
+
+func (t *usageTxn) transferPath(i int) string {
+	return fmt.Sprintf("%stransfer/%08d", t.base, i)
+}
+
+func (s *usageSystem) checkpoint(ctx context.Context, bucket string) error {
+	c, unlock, e := s.lock(ctx, "publish/"+bucket, false)
+	if e != nil {
 		return e
 	}
+	defer unlock()
+	t, e := s.open(c, bucket)
+	if e != nil || t.manifest.Generation == "" {
+		return e
+	}
+	if e = t.ensure(); e != nil {
+		return e
+	}
+	b := t.local
+	transfer := capacityTransfer{Head: b.head}
+	snap := b.db.NewSnapshot()
 	defer snap.Close()
-	start.ctx = ctx
-	before := start.manifest.Index
-	if before == nil {
-		before = &capacityHistory{}
-	}
-	present := map[string]bool{}
-	for _, id := range before.Base {
-		present[id] = !fallback
-	}
-	prefix := start.local.prefix
-	// Exclude the node-local completion marker at the bare prefix.
-	it, e := snap.NewIter(&pebble.IterOptions{LowerBound: []byte(prefix + "d"), UpperBound: []byte(bucket + "\x01")})
+	it, e := snap.NewIter(&pebble.IterOptions{LowerBound: []byte(b.prefix + "d"), UpperBound: []byte(bucket + "\x01")})
 	if e != nil {
 		return e
 	}
 	defer it.Close()
-	var blocks []string
 	rows := usagePart{}
 	flush := func() error {
 		if len(rows) == 0 {
 			return nil
 		}
-		raw, e := json.Marshal(rows)
-		if e != nil {
-			return e
+		raw, err := json.Marshal(rows)
+		if err != nil {
+			return err
 		}
-		hash := blockHash(raw)
-		if !present[hash] {
-			if e = saveConfig(ctx, s.api, start.base+"index/"+hash, raw); e != nil {
-				return e
-			}
+		if err = s.fence(c, func(ctx context.Context) error {
+			return saveConfig(ctx, s.api, t.transferPath(len(transfer.Hashes)), raw)
+		}); err != nil {
+			return err
 		}
-		blocks = append(blocks, hash)
+		transfer.Hashes = append(transfer.Hashes, blockHash(raw))
 		clear(rows)
 		return nil
 	}
 	for ok := it.First(); ok; ok = it.Next() {
-		if e = ctx.Err(); e != nil {
+		if e = c.Err(); e != nil {
 			return e
 		}
 		var v usageValue
 		if e = json.Unmarshal(it.Value(), &v); e != nil {
 			return e
 		}
-		rows[strings.TrimPrefix(string(it.Key()), prefix)] = v
+		rows[strings.TrimPrefix(string(it.Key()), b.prefix)] = v
 		if len(rows) >= 4096 {
 			if e = flush(); e != nil {
 				return e
@@ -105,68 +82,97 @@ func (s *usageSystem) checkpoint(ctx context.Context, bucket string, force bool)
 	if e = flush(); e != nil {
 		return e
 	}
-	c, unlock, e := s.lock(ctx, "publish/"+bucket, false)
+	raw, e := json.Marshal(transfer)
 	if e != nil {
 		return e
 	}
-	defer unlock()
-	t, e := s.open(c, bucket)
+	return s.fence(c, func(ctx context.Context) error { return saveConfig(ctx, s.api, t.base+"transfer/head", raw) })
+}
+
+func (t *usageTxn) importTransfer(b *bucketIndex, head string) error {
+	raw, e := readConfig(t.ctx, t.sys.api, t.base+"transfer/head")
 	if e != nil {
 		return e
 	}
-	h := t.manifest.Index
-	if h == nil {
-		h = &capacityHistory{}
-		t.manifest.Index = h
-	}
-	// Concurrent commits may append to the tail, never drop those entries.
-	n := len(before.Tail)
-	if !h.Last.Equal(before.Last) || len(h.Tail) < n || !slices.Equal(h.Tail[:n], before.Tail) || !slices.Equal(h.Base, before.Base) {
+	var desc capacityTransfer
+	if json.Unmarshal(raw, &desc) != nil || desc.Head != head {
 		return errCapacityCorrupt
 	}
-	obsolete := appendCopy(h.Previous, h.Bridge)
-	if fallback {
-		obsolete = h.Base
-		h.Bridge = appendCopy(h.Bridge, h.Tail[:n])
-	} else {
-		h.Previous, h.Bridge = h.Base, h.Tail[:n]
-	}
-	h.Base, h.Tail = blocks, h.Tail[n:]
-	h.Deltas = h.retained()
-	h.Fallback = len(t.manifest.Parts) == 0
-	legacy := t.manifest.Parts
-	t.manifest.Parts = nil
-	h.Last = UTCNow()
-	t.metadataChanged = true
-	if e = t.publish(); e != nil {
-		return e
-	}
-	if fallback {
-		b := start.local
-		b.Lock()
-		b.fallback = false
-		e = b.write(nil, b.head)
-		b.Unlock()
+	for i, hash := range desc.Hashes {
+		data, e := readConfig(t.ctx, t.sys.api, t.transferPath(i))
 		if e != nil {
 			return e
 		}
-	}
-	live := map[string]bool{}
-	for _, id := range appendCopy(h.Previous, h.Bridge, h.Base, h.Tail) {
-		live[id] = true
-	}
-	for _, id := range obsolete {
-		if !live[id] {
-			if e = s.fence(c, func(gc context.Context) error { return deleteConfig(gc, s.api, t.base+"index/"+id) }); e != nil {
-				return e
-			}
-			live[id] = true
+		var rows usagePart
+		if hash != blockHash(data) || json.Unmarshal(data, &rows) != nil || len(rows) == 0 {
+			return errCapacityCorrupt
 		}
-	}
-	for _, path := range legacy {
-		if e = s.fence(c, func(gc context.Context) error { return deleteConfig(gc, s.api, t.base+path) }); e != nil {
+		if e = b.write(rows, ""); e != nil {
 			return e
 		}
 	}
-	return nil
+	return b.write(nil, head)
+}
+
+func (t *usageTxn) recoverLocal(b *bucketIndex, head string) error {
+	reset := func() error {
+		b.head = ""
+		b.fallback = false
+		return b.db.DeleteRange([]byte(b.prefix), []byte(t.bucket+"\x01"), pebble.NoSync)
+	}
+	if e := reset(); e != nil {
+		return e
+	}
+	if e := t.importTransfer(b, head); e == nil {
+		return nil
+	}
+	if e := t.ctx.Err(); e != nil {
+		return e
+	}
+	if e := reset(); e != nil {
+		return e
+	}
+	// Keep the caller's changes separate. WAL replay reconciles changes made
+	// while listing. Never expose an incomplete scan via the local marker.
+	r := *t
+	r.local = b
+	r.changes = usagePart{}
+	r.totals = nil
+	e := r.sys.walk(r.ctx, r.bucket, "", func(o ObjectInfo) error {
+		v, err := visibleUsage(o)
+		if err != nil {
+			return err
+		}
+		j, applied, err := r.boundary(o.Name)
+		if err != nil {
+			return err
+		}
+		if j.Cutoff > 0 {
+			if !beforeBoundary(v.ObjectTime, j.Cutoff) {
+				v.BoundaryToken = j.Token
+			} else if applied {
+				// Still on disk but already logically released. Preserve the candidate
+				// for cleanup without adding it back to any ancestor totals.
+				v.Pending = true
+				r.changes["f"+o.Name] = v
+			}
+		}
+		if !v.Pending {
+			if err = r.set(o.Name, v); err != nil {
+				return err
+			}
+		}
+		if len(r.changes)+len(r.totals) >= 4096 {
+			return r.stageRows(true)
+		}
+		return nil
+	})
+	if e != nil {
+		return e
+	}
+	r.mergeTotals()
+	// A listing may include writes newer than the published generation.
+	// Never label it with the old generation, even if replay becomes a no-op.
+	t.rebuilt = true
+	return b.write(r.changes, "")
 }

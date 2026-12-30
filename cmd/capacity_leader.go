@@ -64,12 +64,6 @@ func (s *usageSystem) fence(ctx context.Context, fn func(context.Context) error)
 	return fn(c)
 }
 
-func (s *usageSystem) commitManifest(ctx context.Context, t *usageTxn, raw []byte) error {
-	return s.fence(ctx, func(c context.Context) error {
-		return saveConfig(c, s.api, t.base+"manifest", raw)
-	})
-}
-
 func (s *usageSystem) lead(ctx context.Context) {
 	defer s.index.close()
 	for ctx.Err() == nil {
@@ -96,7 +90,10 @@ func (s *usageSystem) lead(ctx context.Context) {
 }
 
 func (s *usageSystem) serveTerm(ctx context.Context) {
-	// Rebuild from the current cluster manifest before allowing physical deletes.
+	o := ctx.Value(capacityTermKey{}).(capacityOwner)
+	s.recovering.Store(&o)
+	defer s.recovering.Store(nil)
+	// Recover every bucket before allowing physical deletes.
 	for ctx.Err() == nil {
 		e := s.restoreAll(ctx)
 		if e == nil {
@@ -115,15 +112,42 @@ func (s *usageSystem) serveTerm(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	o := ctx.Value(capacityTermKey{}).(capacityOwner)
 	s.leader.Store(&o)
+	s.recovering.Store(nil)
 	defer s.leader.Store(nil)
+	work, stop := context.WithCancel(ctx)
+	defer stop()
 	var wg sync.WaitGroup
-	for _, fn := range []func(context.Context){s.run, s.applyLoop, s.deleteLoop, s.snapshotLoop} {
+	for _, fn := range []func(context.Context){s.run, s.applyLoop, s.deleteLoop} {
 		wg.Add(1)
-		go func() { defer wg.Done(); fn(ctx) }()
+		go func() { defer wg.Done(); fn(work) }()
 	}
-	wg.Wait()
+	select {
+	case <-ctx.Done():
+		stop()
+		wg.Wait()
+	case req := <-s.handoff:
+		stop()
+		wg.Wait()
+		func() {
+			defer close(req.done)
+			c, cancel := context.WithCancel(ctx)
+			defer context.AfterFunc(req.ctx, cancel)()
+			defer cancel()
+			buckets, e := s.api.ListBuckets(c, BucketOptions{})
+			if e != nil {
+				scannerLogIf(c, e)
+				return
+			}
+			for _, b := range buckets {
+				if c.Err() != nil {
+					return
+				}
+				scannerLogIf(c, s.checkpoint(c, b.Name))
+			}
+		}()
+		<-ctx.Done()
+	}
 }
 
 func (s *usageSystem) restoreAll(ctx context.Context) error {
@@ -139,25 +163,25 @@ func (s *usageSystem) restoreAll(ctx context.Context) error {
 	return nil
 }
 
-func (s *usageSystem) snapshotLoop(ctx context.Context) {
-	tick := time.NewTicker(time.Minute)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-		}
-		buckets, e := s.api.ListBuckets(ctx, BucketOptions{})
-		if e != nil {
-			scannerLogIf(ctx, e)
-			continue
-		}
-		for _, b := range buckets {
-			if ctx.Err() != nil {
-				return
-			}
-			scannerLogIf(ctx, s.checkpoint(ctx, b.Name, false))
-		}
+type capacityHandoff struct {
+	ctx  context.Context
+	done chan struct{}
+}
+
+// Called only during distributed graceful shutdown. Failure to export is
+// harmless: a later leader can always reconstruct capacity from objects.
+func (s *usageSystem) prepareHandoff(ctx context.Context) {
+	if s.leader.Load() == nil {
+		return
+	}
+	req := capacityHandoff{ctx, make(chan struct{})}
+	select {
+	case s.handoff <- req:
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case <-req.done:
+	case <-ctx.Done():
 	}
 }

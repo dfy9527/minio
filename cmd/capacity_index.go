@@ -1,7 +1,7 @@
 package cmd
 
 import (
-	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -16,7 +16,7 @@ import (
 )
 
 // One database per node. A bucket's local generation is only a cache of
-// its published image; no local commit can acknowledge a cluster WAL.
+// the shared generation. A different generation requires recovery.
 type capacityIndex struct {
 	readers sync.RWMutex
 	mu      sync.Mutex
@@ -35,7 +35,8 @@ type bucketIndex struct {
 
 type capacityHistory struct {
 	Head                         string
-	Base, Previous, Bridge, Tail []string
+	Local                        bool            `json:",omitempty"`
+	Base, Previous, Bridge, Tail []string        `json:",omitempty"`
 	Deltas                       []capacityDelta `json:",omitempty"`
 	Last                         time.Time
 	Fallback                     bool
@@ -167,7 +168,11 @@ func (b *bucketIndex) write(rows usagePart, head string) error {
 			return err
 		}
 	}
-	if err := batch.Commit(pebble.NoSync); err != nil {
+	sync := pebble.NoSync
+	if head != "" {
+		sync = pebble.Sync
+	}
+	if err := batch.Commit(sync); err != nil {
 		return err
 	}
 	b.head = head
@@ -191,6 +196,18 @@ func (t *usageTxn) ensure() error {
 	}
 	if h == nil {
 		h = &capacityHistory{}
+	}
+	if h.Local {
+		if h.Head == "" {
+			return errCapacityCorrupt
+		}
+		if b.head != head {
+			if err := t.recoverLocal(b, head); err != nil {
+				return err
+			}
+		}
+		t.local = b
+		return nil
 	}
 	if b.head != "" && b.head != head {
 		if blocks := h.missing(b.head); len(blocks) > 0 {
@@ -362,46 +379,58 @@ func (t *usageTxn) eachTarget(j capTask, fn func(string, usageValue) error) erro
 
 func blockHash(raw []byte) string { return fmt.Sprintf("%x", sha256.Sum256(raw)) }
 
-func (t *usageTxn) storeBlock(rows usagePart) (string, error) {
-	raw, e := json.Marshal(rows)
-	if e != nil {
-		return "", e
-	}
-	hash := "delta-" + blockHash(raw)
-	return hash, saveConfig(t.ctx, t.sys.api, t.base+"index/"+hash, raw)
-}
-
-// Immutable absolute values plus the task cursor are committed by a single
-// manifest switch. On an ambiguous switch the next open follows that manifest.
-// Stage large sets in bounded blocks. They become visible only with the
-// manifest. Bootstrap can also populate its unpublished local index.
+// Bootstrap writes into an unpublished bucket. Final delete reconciliation
+// must leave the old view readable until the snapshot lock is held.
 func (t *usageTxn) stageRows(bootstrap bool) error {
-	// Bootstrap updates a private database. Other transactions must keep
-	// shared ancestors visible until the final manifest switch.
 	if bootstrap {
 		t.mergeTotals()
 	}
 	if len(t.changes) == 0 {
 		return nil
 	}
-	hash, e := t.storeBlock(t.changes)
-	if e != nil {
-		return e
+	if err := t.ensure(); err != nil {
+		return err
 	}
-	h := t.manifest.Index
-	if h == nil {
-		h = &capacityHistory{}
-		t.manifest.Index = h
-	}
-	h.Tail = append(h.Tail, hash)
 	if bootstrap {
-		if e = t.local.write(t.changes, ""); e != nil {
-			return e
+		if err := t.local.write(t.changes, ""); err != nil {
+			return err
 		}
+	} else {
+		raw, err := json.Marshal(t.changes)
+		if err != nil {
+			return err
+		}
+		if err = t.local.db.Set(t.stageKey(t.staged), raw, pebble.NoSync); err != nil {
+			return err
+		}
+		t.scratch = true
 	}
 	clear(t.changes)
 	t.staged++
 	return nil
+}
+
+// Only the publish-lock holder stages rows. A retry overwrites abandoned slots.
+func (t *usageTxn) stageKey(i int) []byte {
+	return []byte(fmt.Sprintf("\x00stage/%s/%016x", t.bucket, i))
+}
+func (t *usageTxn) applyStaged() error {
+	for i := 0; i < t.staged; i++ {
+		raw, c, e := t.local.db.Get(t.stageKey(i))
+		if e != nil {
+			return e
+		}
+		var rows usagePart
+		e = json.Unmarshal(raw, &rows)
+		c.Close()
+		if e != nil {
+			return e
+		}
+		if e = t.local.write(rows, ""); e != nil {
+			return e
+		}
+	}
+	return t.local.db.DeleteRange(t.stageKey(0), t.stageKey(t.staged), pebble.NoSync)
 }
 
 func (t *usageTxn) mergeTotals() {
@@ -413,37 +442,17 @@ func (t *usageTxn) mergeTotals() {
 
 func (t *usageTxn) publish() error {
 	t.mergeTotals()
-	if t.staged == 0 && len(t.changes) == 0 && !t.metadataChanged && t.manifest.Generation != "" {
+	if !t.rebuilt && t.staged == 0 && len(t.changes) == 0 && !t.metadataChanged && t.manifest.Generation != "" {
 		return nil
 	}
 	gen := mustGetUUID()
-	h := t.manifest.Index
-	if h == nil {
-		h = &capacityHistory{}
-		t.manifest.Index = h
-	}
-	stagedEnd := len(h.Tail)
-	from := cmp.Or(h.Head, t.manifest.Generation)
-	if len(t.changes) > 0 {
-		if e := t.ensure(); e != nil {
-			return e
+	changed := t.rebuilt || len(t.changes) > 0 || t.staged > 0 || t.original == ""
+	if changed {
+		if err := t.ensure(); err != nil {
+			return err
 		}
-		hash, e := t.storeBlock(t.changes)
-		if e != nil {
-			return e
-		}
-		h.Tail = append(h.Tail, hash)
-	}
-	if n := len(h.Tail) - stagedEnd + t.staged; n > 0 {
-		if from != "" {
-			h.Deltas = append(h.Deltas, capacityDelta{From: from, To: gen, Blocks: n})
-		}
-		h.Head = gen
-	} else {
-		h.Head = cmp.Or(from, gen)
-	}
-	if h.Last.IsZero() {
-		h.Last = UTCNow()
+		t.manifest.Parts = nil
+		t.manifest.Index = &capacityHistory{Local: true, Head: gen}
 	}
 	t.manifest.Generation = gen
 	t.manifest.UpdatedAt = UTCNow()
@@ -460,29 +469,34 @@ func (t *usageTxn) publish() error {
 		return e
 	}
 	defer release()
-	raw, e := json.Marshal(t.manifest)
+	wire := t.manifest
+	if wire.Index != nil && wire.Index.Local {
+		wire.LocalHead = wire.Index.Head
+		wire.Index = nil
+	}
+	raw, e := json.Marshal(wire)
 	if e != nil {
 		return e
 	}
-	if e = t.sys.commitManifest(locked, t, raw); e != nil {
-		return e
-	}
-
-	if t.local != nil && (len(t.changes) > 0 || t.staged > 0) {
+	// Publish the shared generation before touching local rows. Readers are
+	// pinned by snapshot. A crash in between leaves a mismatched head, never
+	// an acknowledged WAL with stale rows. No WAL is retired until Sync.
+	return t.sys.fence(locked, func(c context.Context) error {
+		if err := saveConfig(c, t.sys.api, t.base+"manifest", raw); err != nil {
+			return err
+		}
+		if !changed {
+			return nil
+		}
 		t.local.Lock()
 		defer t.local.Unlock()
-		if t.staged > 0 && t.original != "" {
-			blocks := h.Tail[stagedEnd-t.staged : stagedEnd]
-			if len(t.changes) == 0 {
-				return t.replayBlocks(t.local, blocks, h.Head)
-			}
-			if e = t.replayBlocks(t.local, blocks, ""); e != nil {
-				return e
+		if t.scratch {
+			if err := t.applyStaged(); err != nil {
+				return err
 			}
 		}
-		return t.local.write(t.changes, h.Head)
-	}
-	return nil
+		return t.local.write(t.changes, gen)
+	})
 }
 
 func (t *usageTxn) replayBlocks(b *bucketIndex, blocks []string, head string) error {

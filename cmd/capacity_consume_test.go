@@ -92,6 +92,7 @@ func TestCapacityReplayAfterAckFailure(t *testing.T) {
 		t.Fatalf("ack error: %v", e)
 	}
 	check(checkConfig(ctx, api, usageWAL+"pending"))
+	check(first.checkpoint(ctx, bucket))
 	old, e := first.open(ctx, bucket)
 	check(e)
 	next := newUsageSystem(api)

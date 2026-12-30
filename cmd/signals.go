@@ -68,6 +68,12 @@ func handleSignals() {
 		shutdownHealMRFWithTimeout() // this can take time sometimes, it needs to be executed
 		// before stopping s3 operations
 
+		if usage := activeUsage.Load(); globalIsDistErasure && usage != nil {
+			c, cancel := context.WithTimeout(GlobalContext, 2*time.Minute)
+			usage.prepareHandoff(c)
+			cancel()
+		}
+
 		// send signal to various go-routines that they need to quit.
 		cancelGlobalContext()
 

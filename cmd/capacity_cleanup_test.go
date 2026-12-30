@@ -214,6 +214,9 @@ func TestCapacityCleanupYieldsBetweenBatches(t *testing.T) {
 	store.onDelete = nil
 	capacityForeground.Add(-1)
 	active = false
+	if err = s.checkpoint(ctx, bucket); err != nil {
+		t.Fatal(err)
+	}
 	if err = newUsageSystem(store).cleanDelete(ctx, bucket, j.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -268,6 +271,9 @@ func TestCapacityCleanupChunkBoundary(t *testing.T) {
 	if err = tx.publish(); err != nil {
 		t.Fatal(err)
 	}
+	if err = s.checkpoint(ctx, bucket); err != nil {
+		t.Fatal(err)
+	}
 	if err = newUsageSystem(store).cleanDelete(ctx, bucket, j.ID); err == nil {
 		t.Fatal("expected interruption across path chunk boundary")
 	}
@@ -279,6 +285,9 @@ func TestCapacityCleanupChunkBoundary(t *testing.T) {
 		t.Fatalf("wrong batch checkpoint: %+v", durable)
 	}
 	store.fail = ""
+	if err = s.checkpoint(ctx, bucket); err != nil {
+		t.Fatal(err)
+	}
 	if err = newUsageSystem(store).cleanDelete(ctx, bucket, j.ID); err != nil {
 		t.Fatal(err)
 	}

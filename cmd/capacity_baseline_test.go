@@ -35,6 +35,7 @@ func TestCapacityBaselineMarker(t *testing.T) {
 	check(checkConfig(ctx, api, marker))
 
 	// Simulate an interrupted bootstrap or a pre-marker manifest.
+	check(s.checkpoint(ctx, bucket))
 	check(deleteConfig(ctx, api, marker))
 	probe.scanned = false
 	next := newUsageSystem(probe)

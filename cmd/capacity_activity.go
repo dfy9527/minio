@@ -78,7 +78,8 @@ func (s *usageSystem) cleanupBusy(ctx context.Context) bool {
 	a.Lock()
 	defer a.Unlock()
 	term := s.leader.Load()
-	if a.term != term || time.Now().After(a.until) {
+	// Cache busy responses only. An old idle response must never admit a new batch.
+	if !a.busy || a.term != term || time.Now().After(a.until) {
 		a.term = term
 		a.busy = peersBusy(ctx, globalNotificationSys.peerClients)
 		a.until = time.Now().Add(100 * time.Millisecond)

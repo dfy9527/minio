@@ -292,11 +292,13 @@ func TestCapacityResumeCursor(t *testing.T) {
 		if mid.Applied != 1000 {
 			t.Fatal(mid.Applied)
 		}
+		check(s.checkpoint(ctx, bucket))
 		for {
 			n := newUsageSystem(api)
 			more, e := n.applyTicket(ctx, deleteTicket{bucket, j.ID, j.Token})
-			n.index.close()
 			check(e)
+			check(n.checkpoint(ctx, bucket))
+			n.index.close()
 			if !more {
 				break
 			}

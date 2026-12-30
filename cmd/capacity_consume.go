@@ -131,6 +131,27 @@ func (s *usageSystem) readSegment(ctx context.Context, name string) ([]usageReco
 	return records, nil
 }
 
+// Notifications are hints. A periodic durable sweep also handles remote
+// writers, dropped notifications, lease changes and process crashes.
+func (s *usageSystem) consumeReady(ctx context.Context) (int, error) {
+	if s.walMarker != "" || !time.Now().Before(s.walSweep) {
+		n, e := s.drain(ctx)
+		if s.walMarker == "" {
+			interval := 2 * time.Second
+			if globalIsDistErasure || e != nil {
+				interval = 250 * time.Millisecond
+			}
+			s.walSweep = time.Now().Add(interval)
+		}
+		return n, e
+	}
+	names := make([]string, 0, min(len(s.walReady), capacityBatchSize))
+	for len(names) < cap(names) {
+		names = append(names, <-s.walReady)
+	}
+	return s.consumeSegments(ctx, names, false, false)
+}
+
 // A marker is only a fairness cursor. Wrap around even on failure; the
 // existence of the immutable segment is the only durable pending state.
 func (s *usageSystem) drain(ctx context.Context) (int, error) {
@@ -149,6 +170,10 @@ func (s *usageSystem) drain(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	s.walMarker = ""
+	return s.consumeSegments(ctx, names, err == full, true)
+}
+
+func (s *usageSystem) consumeSegments(ctx context.Context, names []string, full, listed bool) (int, error) {
 	type group struct {
 		keys map[string]bool
 		ids  map[string]string
@@ -203,8 +228,12 @@ func (s *usageSystem) drain(ctx context.Context) (int, error) {
 			}
 			ready = append(ready, p)
 		}
-		if (len(names) > 0 && (count >= capacityBatchSize || raw >= 4*capacityBatchSize)) || (len(names) == 0 && err == full) {
-			s.walMarker = page[len(page)-1].name
+		if (len(names) > 0 && (count >= capacityBatchSize || raw >= 4*capacityBatchSize)) || (len(names) == 0 && full) {
+			if listed {
+				s.walMarker = page[len(page)-1].name
+			} else {
+				s.walSweep = time.Time{}
+			}
 			break
 		}
 	}

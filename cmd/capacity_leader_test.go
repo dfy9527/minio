@@ -66,14 +66,14 @@ func TestCapacityLeaderRecovery(t *testing.T) {
 	}
 	put("album/x", "abc")
 	drain(a, first)
-	check(a.checkpoint(first, bucket, true))
+	check(a.checkpoint(first, bucket))
 	put("album/x", "12345")
 	drain(a, first)
-	check(a.checkpoint(first, bucket, true))
+	check(a.checkpoint(first, bucket))
 	tx, e := a.open(first, bucket)
 	check(e)
 	h := tx.manifest.Index
-	if len(h.Previous) == 0 || len(h.Bridge) == 0 || len(h.Base) == 0 {
+	if !h.Local || len(h.Tail)+len(h.Bridge)+len(h.Base) != 0 {
 		t.Fatal(h)
 	}
 	if _, err := os.Stat(filepath.Join(a.index.dir, "CURRENT")); err != nil {
@@ -83,7 +83,7 @@ func TestCapacityLeaderRecovery(t *testing.T) {
 	drain(a, first)
 	verify(a, 7)
 	// Lose the leader's local disk and the newest cluster image.
-	check(saveConfig(ctx, api, tx.base+"index/"+h.Base[0], []byte("corrupt")))
+	check(saveConfig(ctx, api, tx.transferPath(0), []byte("corrupt")))
 	a.index.close()
 	lease.Unlock(lock)
 	put("album/z", "four")
@@ -100,10 +100,11 @@ func TestCapacityLeaderRecovery(t *testing.T) {
 		t.Fatal("stale leader published")
 	}
 	check(b.restoreAll(second))
-	verify(b, 7)
+	verify(b, 11) // Rebuild already includes the unacknowledged upload.
 	drain(b, second)
 	verify(b, 11)
 	// Same segment twice must not add an overwrite twice.
+	check(b.checkpoint(second, bucket))
 	put("album/z", "a")
 	broken := newUsageSystem(failingUsageStore{api, "/manifest"})
 	defer broken.index.close()
@@ -113,15 +114,15 @@ func TestCapacityLeaderRecovery(t *testing.T) {
 	verify(b, 11)
 	drain(b, second)
 	verify(b, 8)
-	check(b.checkpoint(second, bucket, true))
+	check(b.checkpoint(second, bucket))
 	cold := node()
 	verify(cold, 8)
 	put("album/m", "1")
 	drain(b, second)
-	check(b.checkpoint(second, bucket, true))
+	check(b.checkpoint(second, bucket))
 	verify(node(), 9)
-	if _, e = readConfig(ctx, api, tx.base+"index/"+h.Previous[0]); !errors.Is(e, errConfigNotFound) {
-		t.Fatal("obsolete checkpoint retained", e)
+	if _, e = readConfig(ctx, api, tx.transferPath(1)); !errors.Is(e, errConfigNotFound) {
+		t.Fatal("unexpected transfer page", e)
 	}
 }
 
@@ -233,7 +234,7 @@ func TestCapacityStreamedRecovery(t *testing.T) {
 		}
 	}
 	check(tx.publish())
-	check(s.checkpoint(ctx, b, true))
+	check(s.checkpoint(ctx, b))
 	purge, e := s.open(ctx, b)
 	check(e)
 	for i := range 4097 {
@@ -243,6 +244,7 @@ func TestCapacityStreamedRecovery(t *testing.T) {
 		}
 	}
 	check(purge.publish())
+	check(s.checkpoint(ctx, b))
 	cold := newUsageSystem(api)
 	defer cold.index.close()
 	for _, node := range []*usageSystem{s, cold} {
@@ -280,9 +282,9 @@ func TestCapacityLegacyImportAndSnapshotRetry(t *testing.T) {
 	check(saveConfig(ctx, api, tx.base+"f-old", []byte(`{"old":{"bytes":7,"count":1}}`)))
 	check(saveConfig(ctx, api, tx.base+"manifest", []byte(`{"Generation":"v1","Parts":{"d-000":"d-old","f-000":"f-old"}}`)))
 	check(s.initialize(ctx, b, false))
-	broken := newUsageSystem(failingUsageStore{api, "/manifest"})
+	broken := newUsageSystem(failingUsageStore{api, "/transfer/head"})
 	defer broken.index.close()
-	if e = broken.checkpoint(ctx, b, true); e == nil {
+	if e = broken.checkpoint(ctx, b); e == nil {
 		t.Fatal("expected publication failure")
 	}
 	prev, e := s.open(ctx, b)
@@ -290,13 +292,15 @@ func TestCapacityLegacyImportAndSnapshotRetry(t *testing.T) {
 	if prev.manifest.Generation != "v1" {
 		t.Fatal("lost legacy generation")
 	}
-	check(s.checkpoint(ctx, b, true))
+	check(s.checkpoint(ctx, b))
 	cold := newUsageSystem(api)
 	defer cold.index.close()
 	view, e := cold.open(ctx, b)
 	check(e)
-	if len(view.manifest.Parts) != 0 || view.manifest.Index == nil {
-		t.Fatal("legacy index still active")
+	check(view.set("old", usageValue{Count: 1, Bytes: 7, ObjectTime: 1}))
+	check(view.publish())
+	if len(view.manifest.Parts) != 0 || !view.manifest.Index.Local {
+		t.Fatal("legacy history retained after publication")
 	}
 	for _, key := range []string{"d", "fold"} {
 		v, e := view.get(key)
@@ -304,5 +308,110 @@ func TestCapacityLegacyImportAndSnapshotRetry(t *testing.T) {
 		if v.Count != 1 || v.Bytes != 7 {
 			t.Fatal(key, v)
 		}
+	}
+}
+
+// No planned handoff. Keep the old data on disk while the new leader
+// reconstitutes only the logically visible subset of the directory.
+func TestCapacityColdRebuildDeleteBoundary(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	api, roots, e := prepareErasure(ctx, 4)
+	check(e)
+	defer removeRoots(roots)
+	defer api.Shutdown(ctx)
+	const bucket = "cold-boundary"
+	check(api.MakeBucket(ctx, bucket, MakeBucketOptions{}))
+	a := newUsageSystem(api)
+	defer a.index.close()
+	check(a.initialize(ctx, bucket, true))
+	old := activeUsage.Swap(a)
+	defer activeUsage.Store(old)
+	go a.writeLoop(ctx)
+	defer func() { cancel(); <-a.stopped }()
+	put := func(k, data string) {
+		_, e := api.PutObject(ctx, bucket, k, mustGetPutObjReader(t, strings.NewReader(data), int64(len(data)), "", ""), ObjectOptions{})
+		check(e)
+	}
+	put("album/old", "123")
+	put("album/replace", "45")
+	_, e = a.drain(ctx)
+	check(e)
+	j, e := a.submitDelete(ctx, bucket, []string{"album/"})
+	check(e)
+	_, e = a.applyDelete(ctx, bucket, j.ID)
+	check(e)
+	put("album/replace", "new-data")
+	b := newUsageSystem(api)
+	defer b.index.close()
+	check(b.restoreAll(ctx))
+	verify := func() {
+		tx, e := b.open(ctx, bucket)
+		check(e)
+		for _, p := range []string{"", "album/"} {
+			v, e := tx.directoryValue(p)
+			check(e)
+			if v.Count != 1 || v.Bytes != 8 {
+				t.Fatalf("%q: %+v", p, v)
+			}
+		}
+		if !tx.manifest.Index.Local || len(tx.manifest.Index.Tail) > 0 {
+			t.Fatal("unexpected shared history")
+		}
+	}
+	verify()
+	_, e = b.drain(ctx)
+	check(e)
+	check(b.cleanDelete(ctx, bucket, j.ID))
+	verify()
+	_, e = api.GetObjectInfo(ctx, bucket, "album/replace", ObjectOptions{})
+	check(e)
+	if _, e = api.GetObjectInfo(ctx, bucket, "album/old", ObjectOptions{}); !isErrObjectNotFound(e) {
+		t.Fatalf("old object still visible: %v", e)
+	}
+}
+
+func TestCapacityGracefulTransfer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	api, roots, e := prepareErasure(ctx, 4)
+	check(e)
+	defer removeRoots(roots)
+	defer api.Shutdown(ctx)
+	const bucket = "planned-handoff"
+	check(api.MakeBucket(ctx, bucket, MakeBucketOptions{}))
+	a := newUsageSystem(api)
+	defer a.index.close()
+	term, e := a.claim(ctx)
+	check(e)
+	done := make(chan struct{})
+	go func() { defer close(done); a.serveTerm(term) }()
+	defer func() { cancel(); <-done }()
+	for a.leader.Load() == nil {
+		check(ctx.Err())
+		time.Sleep(time.Millisecond)
+	}
+	a.prepareHandoff(ctx)
+	check(ctx.Err())
+	probe := &capacityProbe{ObjectLayer: api, bucket: bucket}
+	b := newUsageSystem(probe)
+	defer b.index.close()
+	next, e := b.claim(ctx)
+	check(e)
+	check(b.restoreAll(next))
+	if probe.scanned {
+		t.Fatal("planned transfer listed user objects")
 	}
 }

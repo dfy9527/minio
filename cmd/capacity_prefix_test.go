@@ -58,6 +58,9 @@ func TestCapacityCleanupPrefixMarker(t *testing.T) {
 		t.Fatalf("prefix checkpoint missing: %+v", durable)
 	}
 	store.fail = ""
+	if err = s.checkpoint(ctx, bucket); err != nil {
+		t.Fatal(err)
+	}
 	if err = newUsageSystem(store).cleanDelete(ctx, bucket, j.ID); err != nil {
 		t.Fatal(err)
 	}

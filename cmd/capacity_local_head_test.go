@@ -15,7 +15,7 @@ type capacityIndexReads struct {
 }
 
 func (s *capacityIndexReads) GetObjectNInfo(ctx context.Context, bucket, object string, rs *HTTPRangeSpec, h http.Header, opts ObjectOptions) (*GetObjectReader, error) {
-	if _, hash, ok := strings.Cut(object, "/index/"); ok {
+	if _, hash, ok := strings.Cut(object, "/transfer/"); ok {
 		s.blocks = append(s.blocks, hash)
 		if hash == s.fail {
 			return nil, errCapacityCorrupt
@@ -67,39 +67,28 @@ func TestCapacityLocalHeadRecovery(t *testing.T) {
 	}
 	put(local, 1)
 	verify(1) // Exact local head: no index downloads, even after restart.
+	check(local.checkpoint(ctx, bucket))
 	put(writer, 2)
-	check(writer.checkpoint(ctx, bucket, true))
-	h := put(writer, 3)
-	verify(3, h.Bridge[1], h.Tail[0]) // Skip the base and the first bridge block.
-	verify(3)
-
-	// Lose the last block after a partial application. Neither head is safe.
-	put(writer, 4)
-	h = put(writer, 5)
-	reads.fail = h.Tail[2]
+	check(writer.checkpoint(ctx, bucket))
+	verify(2, "head", "00000000")
+	verify(2)
+	// An unreadable transfer must fall back to the actual bucket, which
+	// contains no objects (the rows above are synthetic).
+	put(writer, 3)
+	check(writer.checkpoint(ctx, bucket))
+	reads.fail = "00000000"
 	tx, err := local.open(ctx, bucket)
 	check(err)
-	if err = tx.ensure(); err == nil {
-		t.Fatal("incomplete replay succeeded")
-	}
-	local.index.close()
-	b, err := local.index.bucket(bucket)
+	v, err := tx.get("d")
 	check(err)
-	if b.head != "" {
-		t.Fatalf("partial image retained head %q", b.head)
+	if v.Count != 0 {
+		t.Fatal("partial transfer accepted", v)
 	}
 	reads.fail = ""
-	verify(5, appendCopy(h.Base, h.Tail)...)
-	verify(5)
-
-	// Once both checkpoints have rotated, an old head has no ancestry proof.
-	put(writer, 6)
-	check(writer.checkpoint(ctx, bucket, true))
-	put(writer, 7)
-	check(writer.checkpoint(ctx, bucket, true))
-	tx, err = writer.open(ctx, bucket)
-	check(err)
-	verify(7, tx.manifest.Index.Base...)
+	put(writer, 4)
+	check(writer.checkpoint(ctx, bucket))
+	verify(4, "head", "00000000")
+	verify(4)
 }
 
 func TestCapacityDeltaSuffix(t *testing.T) {

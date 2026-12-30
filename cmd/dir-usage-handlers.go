@@ -84,6 +84,28 @@ func (a adminAPIHandlers) DirectoryUsageHandler(w http.ResponseWriter, r *http.R
 		}
 		s.index.readers.RLock()
 		defer s.index.readers.RUnlock()
+		if recovery := s.recovering.Load(); recovery != nil && *recovery == owner {
+			queries, batch, err := decodeUsageQueries(r.Body)
+			if err != nil {
+				fail(err)
+				return
+			}
+			out := make([]dirUsageResult, len(queries))
+			for i, q := range queries {
+				out[i] = dirUsageResult{Bucket: q.Bucket, Status: "recovering"}
+			}
+			var result any = out
+			if !batch {
+				result = out[0]
+			}
+			raw, err := json.Marshal(result)
+			if err != nil {
+				fail(err)
+				return
+			}
+			writeSuccessResponseJSON(w, raw)
+			return
+		}
 		if local := s.leader.Load(); local == nil || *local != owner {
 			writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL)
 			return

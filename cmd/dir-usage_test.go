@@ -51,9 +51,10 @@ func TestDirUsageRecovery(t *testing.T) {
 	defer activeUsage.Store(old)
 	go s.writeLoop(ctx)
 	check(s.initialize(ctx, bucket, false))
+	reader := s
 	verify := func(p string, n, c int64) {
 		t.Helper()
-		tx, e := newUsageSystem(api).open(ctx, bucket)
+		tx, e := reader.open(ctx, bucket)
 		check(e)
 		v, e := tx.get("d" + p)
 		check(e)
@@ -75,12 +76,14 @@ func TestDirUsageRecovery(t *testing.T) {
 	if current.Size != 3 {
 		t.Fatal("failed registration changed the object")
 	}
+	check(s.checkpoint(ctx, bucket))
 	put("a/b/f", "longer")
 	put("a/b/f", "12345")
 	put("a/root", "")
 	put("ab/f", "xyz")
 	// Simulate lost notifications and a fresh process with no in-memory state.
 	recovered := newUsageSystem(api)
+	defer recovered.index.close()
 	broken := newUsageSystem(failingUsageStore{api, "/manifest"})
 	if _, err = broken.drain(ctx); err == nil {
 		t.Fatal("expected manifest failure")
@@ -95,6 +98,7 @@ func TestDirUsageRecovery(t *testing.T) {
 		}
 	}
 	drain()
+	reader = recovered
 	verify("", 8, 3)
 	verify("a/", 5, 2)
 	verify("a/b/", 5, 1)
