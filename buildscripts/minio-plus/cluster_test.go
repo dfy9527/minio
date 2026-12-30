@@ -122,28 +122,35 @@ func request(ctx context.Context, method, url, body string) ([]byte, error) {
 	return data, nil
 }
 
-// Only readiness probes and the idempotent delete after node loss retry
-// transient write-quorum failures. Normal workload operations stay strict.
+// Only readiness probes and the idempotent delete after node loss may
+// retry while write quorum or the capacity leader is unavailable.
+func transientWriteError(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "503 Service Unavailable") &&
+		(strings.Contains(msg, "<Code>SlowDownWrite</Code>") ||
+			strings.Contains(msg, "<Code>XMinioServerNotInitialized</Code>"))
+}
+
 func deleteAfterNodeLoss(ctx context.Context, url string) error {
-	// Allow the in-flight grid calls and distributed locks to detect the
-	// lost node before the surviving nodes can complete the delete.
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	// A killed leader cannot release its lease. Allow lock expiry and
+	// re-election before requiring the surviving nodes to accept writes.
+	ctx, cancel := context.WithTimeout(ctx, 240*time.Second)
 	defer cancel()
 	for {
 		_, err := request(ctx, http.MethodDelete, url, "")
-		if err == nil || !strings.Contains(err.Error(), "503 Service Unavailable") || !strings.Contains(err.Error(), "<Code>SlowDownWrite</Code>") {
+		if err == nil || !transientWriteError(err) {
 			return err
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("write quorum did not recover: %w", err)
+			return fmt.Errorf("writes did not recover: %w", err)
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
 }
 
 // Cluster health can pass before every peer connection used by writes is
-// established. Exercise the same WAL and object commit path as the workload.
+// established. Exercise the same capacity registration and object commit path as the workload.
 func waitWritable(ctx context.Context, url string) error {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -153,7 +160,7 @@ func waitWritable(ctx context.Context, url string) error {
 			if err == nil {
 				break
 			}
-			if !strings.Contains(err.Error(), "503 Service Unavailable") || !strings.Contains(err.Error(), "<Code>SlowDownWrite</Code>") {
+			if !transientWriteError(err) {
 				return err
 			}
 			select {
@@ -270,19 +277,19 @@ func TestClusterRecovery(t *testing.T) {
 }
 
 func TestWaitWritable(t *testing.T) {
-	for _, code := range []string{"SlowDownWrite", "SlowDownRead"} {
+	for _, code := range []string{"SlowDownWrite", "XMinioServerNotInitialized", "SlowDownRead"} {
 		t.Run(code, func(t *testing.T) {
 			var methods []string
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				methods = append(methods, r.Method)
-				if len(methods) == 1 || (code == "SlowDownWrite" && len(methods) == 3) {
+				if len(methods) == 1 || len(methods) == 3 {
 					w.WriteHeader(http.StatusServiceUnavailable)
 					fmt.Fprintf(w, "<Error><Code>%s</Code></Error>", code)
 				}
 			}))
 			defer srv.Close()
 			err := waitWritable(t.Context(), srv.URL+"/bucket/probe")
-			if code == "SlowDownWrite" {
+			if code == "SlowDownWrite" || code == "XMinioServerNotInitialized" {
 				if err != nil || strings.Join(methods, ",") != "PUT,PUT,DELETE,DELETE" {
 					t.Fatal(err, methods)
 				}
@@ -301,7 +308,7 @@ func TestWaitWritable(t *testing.T) {
 }
 
 func TestDeleteAfterNodeLoss(t *testing.T) {
-	for _, code := range []string{"SlowDownWrite", "SlowDownRead"} {
+	for _, code := range []string{"SlowDownWrite", "XMinioServerNotInitialized", "SlowDownRead"} {
 		t.Run(code, func(t *testing.T) {
 			var calls atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -312,7 +319,7 @@ func TestDeleteAfterNodeLoss(t *testing.T) {
 			}))
 			defer srv.Close()
 			err := deleteAfterNodeLoss(t.Context(), srv.URL+"/bucket/key")
-			if code == "SlowDownWrite" {
+			if code == "SlowDownWrite" || code == "XMinioServerNotInitialized" {
 				if err != nil || calls.Load() != 2 {
 					t.Fatal(err, calls.Load())
 				}
