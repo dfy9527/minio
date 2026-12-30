@@ -57,7 +57,9 @@ type usageTxn struct {
 	original        string
 	staged          int
 	scratch         bool
+	ack             []pendingEntry
 	rebuilt         bool
+	transferTerm    string
 	metadataChanged bool
 	reopen          bool
 }
@@ -211,17 +213,21 @@ func (s *usageSystem) refreshBatch(ctx context.Context, bucket string, keys map[
 				return err
 			}
 			t, err := s.open(pin, bucket)
+			truncated := false
 			if err == nil && t.manifest.Generation != "" {
 				full := errors.New("prefix page full")
+				size := 0
 				err = t.scanFrom(root, marker, func(k string, _ usageValue) error {
 					page[k[1:]] = false
-					if len(page) == capacityBatchSize {
+					size += pendingKeySize(k)
+					if len(page) == capacityBatchSize || size >= pendingBudget {
 						marker = k + "\x00"
 						return full
 					}
 					return nil
 				})
 				if err == full {
+					truncated = true
 					err = nil
 				}
 			}
@@ -235,10 +241,13 @@ func (s *usageSystem) refreshBatch(ctx context.Context, bucket string, keys map[
 			if err = s.refreshKeys(ctx, bucket, page, nil); err != nil {
 				return err
 			}
-			if len(page) < capacityBatchSize {
+			if !truncated {
 				break
 			}
 		}
+	}
+	if ids == nil && ctx.Value(pendingAckKey{}) != nil {
+		ids = map[string]string{}
 	}
 	return s.refreshKeys(ctx, bucket, keys, ids)
 }
@@ -254,12 +263,28 @@ func (s *usageSystem) refreshKeys(ctx context.Context, bucket string, keys map[s
 		return err
 	}
 	if t.manifest.Generation == "" {
-		// Publish the initial scan before acknowledging this bucket's WAL.
+		if s.pending != nil {
+			if _, e := s.api.GetBucketInfo(ctx, bucket, BucketOptions{}); e != nil {
+				if !isErrBucketNotFound(e) {
+					return e
+				}
+				// Bucket deletion/recreation also holds publish. New registrations
+				// have different IDs and cannot be erased by this acknowledgement.
+				rows, _ := ctx.Value(pendingAckKey{}).([]pendingEntry)
+				batch := s.index.db.NewBatch()
+				defer batch.Close()
+				return s.fence(ctx, func(c context.Context) error { return s.retirePending(c, batch, rows) })
+			}
+		}
+		// Publish the initial scan before acknowledging this bucket's changes.
 		err = s.baseline(ctx, bucket, false)
 		if isErrBucketNotFound(err) {
 			return nil
 		} // The bucket was removed.
 		return err
+	}
+	if ids != nil {
+		t.ack, _ = ctx.Value(pendingAckKey{}).([]pendingEntry)
 	}
 	type result struct {
 		key   string
@@ -275,8 +300,13 @@ func (s *usageSystem) refreshKeys(ctx context.Context, bucket string, keys map[s
 	reads.SetLimit(8)
 	for i := range values {
 		k := values[i].key
-		if len(t.manifest.DeleteTasks) == 0 {
-			if v, ok := s.takeHint(bucket, k, ids[k]); ok {
+		if v, ok := s.takeHint(bucket, k, ids[k]); ok {
+			// Only a deletion covering this key affects its cutoff.
+			task, _, e := t.boundary(k)
+			if e != nil {
+				return e
+			}
+			if task.Cutoff == 0 {
 				values[i].value = v
 				continue
 			}
@@ -365,7 +395,23 @@ func (s *usageSystem) baseline(ctx context.Context, bucket string, empty bool) e
 			return err
 		}
 		if t.manifest.Generation != "" {
-			if e := t.ensure(); e != nil {
+			if s.pending != nil && s.pending.cold && ctx.Value(capacityTermKey{}) != nil {
+				// No ancestry proof. Old local rows and legacy shared history may
+				// both predate the last writer. Keep the durable deletion plan.
+				b, e := s.index.bucket(bucket)
+				if e != nil {
+					return e
+				}
+				b.Lock()
+				head := t.manifest.LocalHead
+				t.transferTerm = s.pending.previous
+				e = t.recoverLocal(b, head)
+				b.Unlock()
+				if e != nil {
+					return e
+				}
+				t.local = b
+			} else if e := t.ensure(); e != nil {
 				return e
 			}
 			if t.rebuilt {

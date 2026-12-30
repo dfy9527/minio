@@ -156,7 +156,7 @@ func TestUsageWALSegmentLimits(t *testing.T) {
 		r.Keys[i] = strings.Repeat("<", 500)
 	}
 	n := 0
-	err := splitUsageWAL(r.Bucket, nil, r.Keys, func(data []byte) error {
+	err := splitUsageWAL(r.Bucket, nil, r.Keys, func(_ []usageRecord, data []byte) error {
 		var records []usageRecord
 		if len(data) > walBytes || json.Unmarshal(data, &records) != nil || len(records) != 1 || len(records[0].Keys) > walKeys || !records[0].Prefix {
 			t.Fatal("invalid segment")
@@ -212,7 +212,7 @@ func TestUsageWALBucketGateAndDedup(t *testing.T) {
 	p := &walBatchProbe{ns: newNSLock(false), released: make(chan string, 4), segments: make(chan []usageRecord, 4)}
 	s := newUsageSystem(p)
 	enqueue := func(bucket string, prefix bool, keys ...string) usageRequest {
-		r := usageRequest{usageRecord{bucket, keys, prefix}, make(chan usageLease, 1), make(chan struct{})}
+		r := usageRequest{record: usageRecord{bucket, keys, prefix}, ready: make(chan usageLease, 1), done: make(chan struct{})}
 		s.requests <- r
 		return r
 	}

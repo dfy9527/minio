@@ -60,7 +60,7 @@ func TestCapacityCompare(t *testing.T) {
 			const bucket = "capacity-compare"
 			check(api.MakeBucket(ctx, bucket, MakeBucketOptions{}))
 			c := &capacityCounts{ObjectLayer: api}
-			s := newUsageSystem(c)
+			s := newPendingUsage(c)
 			check(s.setIndexPath(roots))
 			defer s.index.close()
 			previous := activeUsage.Swap(nil)
@@ -70,6 +70,7 @@ func TestCapacityCompare(t *testing.T) {
 				term, e := s.claim(ctx)
 				check(e)
 				owner := term.Value(capacityTermKey{}).(capacityOwner)
+				check(s.markReady(term, owner))
 				s.leader.Store(&owner)
 				activeUsage.Store(s)
 				var jobs errgroup.Group

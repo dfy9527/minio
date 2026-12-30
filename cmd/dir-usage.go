@@ -14,6 +14,7 @@ var enableUsage atomic.Bool
 
 type usageSystem struct {
 	api         ObjectLayer
+	pending     *pendingStore
 	handoff     chan capacityHandoff
 	deleteReady chan deleteTicket
 	requests    chan usageRequest
@@ -30,6 +31,7 @@ type usageSystem struct {
 	walMarker   string // owned by the single drain loop
 }
 type usageRequest struct {
+	cost   int64
 	record usageRecord
 	ready  chan usageLease
 	done   chan struct{}
@@ -43,6 +45,12 @@ type usageRecord struct {
 	Bucket string
 	Keys   []string
 	Prefix bool
+}
+
+func newPendingUsage(api ObjectLayer) *usageSystem {
+	s := newUsageSystem(api)
+	s.pending = &pendingStore{rpc: make(chan struct{}, walWorkers)}
+	return s
 }
 
 func newUsageSystem(api ObjectLayer) *usageSystem {
@@ -81,6 +89,22 @@ func beginUsage(ctx context.Context, bucket string, prefix bool, keys ...string)
 	if s == nil || isMinioMetaBucketName(bucket) || len(keys) == 0 {
 		return ctx, func() {}, nil
 	}
+	// Bound copied keys in the admission queue, including multi-delete requests.
+	var cost int64
+	if s.pending != nil {
+		cost = int64(256 + len(bucket))
+		for _, k := range keys {
+			cost += int64(64 + len(k))
+		}
+		if !s.pending.reserve(cost) {
+			return ctx, nil, errServerNotInitialized
+		}
+		defer func() {
+			if cost != 0 {
+				s.pending.queued.Add(-cost)
+			}
+		}()
+	}
 	record := usageRecord{Bucket: bucket, Prefix: prefix, Keys: make([]string, len(keys))}
 	for i, k := range keys {
 		record.Keys[i] = decodeDirObject(k)
@@ -101,9 +125,10 @@ func beginUsage(ctx context.Context, bucket string, prefix bool, keys ...string)
 	// does not count as foreground work.
 	capacityForeground.Add(1)
 	defer capacityForeground.Add(-1)
-	r := usageRequest{record: record, ready: make(chan usageLease, 1), done: make(chan struct{})}
+	r := usageRequest{cost: cost, record: record, ready: make(chan usageLease, 1), done: make(chan struct{})}
 	select {
 	case s.requests <- r:
+		cost = 0 // the queue owns the reservation, including after cancellation
 	case <-s.stopped:
 		return ctx, nil, context.Canceled
 	case <-ctx.Done():
@@ -166,6 +191,10 @@ func (s *usageSystem) walkFrom(ctx context.Context, bucket, prefix, marker strin
 }
 
 func (s *usageSystem) run(ctx context.Context) {
+	if s.pending != nil {
+		s.runPending(ctx)
+		return
+	}
 	for ctx.Err() == nil {
 		_, err := s.consumeReady(ctx)
 		if err != nil {

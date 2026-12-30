@@ -90,11 +90,12 @@ func (i *capacityIndex) close() {
 	i.buckets = nil
 }
 
-func (i *capacityIndex) bucket(bucket string) (*bucketIndex, error) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
+// Called with i.mu held.
+func (i *capacityIndex) openDB() error {
 	if i.db == nil {
-		opts := &pebble.Options{}
+		cache := pebble.NewCache(128 << 20)
+		defer cache.Unref()
+		opts := &pebble.Options{Cache: cache, MemTableSize: 16 << 20, MemTableStopWritesThreshold: 3, MaxConcurrentCompactions: func() int { return 1 }}
 		dir := i.dir
 		if dir == "" {
 			opts.FS = vfs.NewMem()
@@ -102,10 +103,19 @@ func (i *capacityIndex) bucket(bucket string) (*bucketIndex, error) {
 		}
 		db, e := pebble.Open(dir, opts)
 		if e != nil {
-			return nil, e
+			return e
 		}
 		i.db = db
 		i.buckets = make(map[string]*bucketIndex)
+	}
+	return nil
+}
+
+func (i *capacityIndex) bucket(bucket string) (*bucketIndex, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if e := i.openDB(); e != nil {
+		return nil, e
 	}
 	if i.buckets[bucket] == nil {
 		b := &bucketIndex{db: i.db, prefix: bucket + "\x00"}
@@ -135,6 +145,13 @@ func (s *usageSystem) setIndexPath(paths []string) error {
 func (b *bucketIndex) write(rows usagePart, head string) error {
 	batch := b.db.NewBatch()
 	defer batch.Close()
+	if err := b.putRows(batch, rows); err != nil {
+		return err
+	}
+	return b.commitRows(batch, head)
+}
+
+func (b *bucketIndex) putRows(batch *pebble.Batch, rows usagePart) error {
 	for k, v := range rows {
 		if len(k) < 1 || (k[0] != 'd' && k[0] != 'f') || v.Count < 0 || v.Bytes < 0 {
 			return errCapacityCorrupt
@@ -154,6 +171,10 @@ func (b *bucketIndex) write(rows usagePart, head string) error {
 			}
 		}
 	}
+	return nil
+}
+
+func (b *bucketIndex) commitRows(batch *pebble.Batch, head string) error {
 	if head != "" {
 		marker := append([]byte{0}, head...)
 		if b.fallback {
@@ -442,6 +463,9 @@ func (t *usageTxn) mergeTotals() {
 
 func (t *usageTxn) publish() error {
 	t.mergeTotals()
+	if t.ack != nil && !t.rebuilt && t.manifest.Index != nil && t.manifest.Index.Local && t.original != "" && !t.metadataChanged && t.staged == 0 {
+		return t.commitPending()
+	}
 	if !t.rebuilt && t.staged == 0 && len(t.changes) == 0 && !t.metadataChanged && t.manifest.Generation != "" {
 		return nil
 	}

@@ -110,7 +110,8 @@ func (s *usageSystem) writeLoop(ctx context.Context) {
 				return
 			case r = <-s.requests:
 			}
-			if len(r.record.Keys) < walKeys && len(s.requests) == 0 {
+			// Pending uploads batch only requests already available.
+			if s.pending == nil && len(r.record.Keys) < walKeys && len(s.requests) == 0 {
 				time.Sleep(walWindow)
 			}
 		} else {
@@ -137,6 +138,9 @@ func (s *usageSystem) writeLoop(ctx context.Context) {
 		}
 		select {
 		case <-r.done:
+			if r.cost != 0 {
+				s.pending.queued.Add(-r.cost)
+			}
 			continue
 		default:
 		}
@@ -160,11 +164,41 @@ func (s *usageSystem) writeLoop(ctx context.Context) {
 // second gate while holding the first, even for interleaved buckets.
 func (s *usageSystem) register(ctx context.Context, b *walBatch) {
 	bucket := b.requests[0].record.Bucket
+	deadline := time.Now().Add(5 * time.Second)
+	free := func() {
+		for _, r := range b.requests {
+			if r.cost != 0 {
+				s.pending.queued.Add(-r.cost)
+			}
+		}
+	}
+	for !s.registerOnce(ctx, b, bucket, deadline, free) {
+		// Drop both the upload gate and the election barrier between retries.
+		select {
+		case <-ctx.Done():
+			free()
+			return
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+}
+func (s *usageSystem) registerOnce(ctx context.Context, b *walBatch, bucket string, deadline time.Time, free func()) bool {
 	c, cancel := context.WithCancel(ctx)
 	c, gate, err := s.lock(c, "gate/"+bucket, true)
 	var releases []func()
+	var epoch capacityOwner
+	if err == nil && s.pending != nil {
+		var release func()
+		var permit context.Context
+		permit, release, epoch, err = s.admit(c)
+		if err == nil {
+			releases = append(releases, release)
+			c = permit
+		}
+	}
+	locks := len(releases)
 	var id string
-	persist := func(data []byte) error {
+	persist := func(records []usageRecord, data []byte) error {
 		name := mustGetUUID()
 		locked, release, err := s.lock(c, "batch/"+name, false)
 		if err != nil {
@@ -173,6 +207,9 @@ func (s *usageSystem) register(ctx context.Context, b *walBatch) {
 		releases = append(releases, release)
 		id = name
 		c = locked
+		if s.pending != nil {
+			return s.sendPending(c, epoch, name, records)
+		}
 		return saveConfig(c, s.api, usageWAL+name, data)
 	}
 	if err == nil {
@@ -186,14 +223,11 @@ func (s *usageSystem) register(ctx context.Context, b *walBatch) {
 		}
 		err = splitUsageWAL(bucket, exact, prefixes, persist)
 	}
-	if len(releases) != 1 {
+	if len(releases)-locks != 1 {
 		id = ""
 	}
 	if err == nil {
 		err = c.Err()
-	}
-	for _, r := range b.requests {
-		r.ready <- usageLease{ctx: c, id: id, err: err}
 	}
 	release := func() {
 		for i := len(releases) - 1; i >= 0; i-- {
@@ -204,9 +238,17 @@ func (s *usageSystem) register(ctx context.Context, b *walBatch) {
 		}
 		cancel()
 	}
+	if errors.Is(err, errServerNotInitialized) && s.pending != nil && time.Now().Before(deadline) {
+		release()
+		return false
+	}
+	for _, r := range b.requests {
+		r.ready <- usageLease{ctx: c, id: id, err: err}
+	}
 	if err != nil {
 		release()
-		return
+		free()
+		return true
 	}
 	go func() {
 		// Cancellation invalidates the permit, but does not mean the operation
@@ -215,7 +257,8 @@ func (s *usageSystem) register(ctx context.Context, b *walBatch) {
 			<-r.done
 		}
 		release()
-		if id != "" && s.leader.Load() != nil {
+		free()
+		if s.pending == nil && id != "" && s.leader.Load() != nil {
 			select {
 			case s.walReady <- usageWAL + id:
 			default:
@@ -223,9 +266,10 @@ func (s *usageSystem) register(ctx context.Context, b *walBatch) {
 		}
 		s.signal()
 	}()
+	return true
 }
 
-func splitUsageWAL(bucket string, exact, prefixes []string, persist func([]byte) error) error {
+func splitUsageWAL(bucket string, exact, prefixes []string, persist func([]usageRecord, []byte) error) error {
 	for len(exact)+len(prefixes) > 0 {
 		n := min(len(exact)+len(prefixes), walKeys)
 		for {
@@ -242,7 +286,7 @@ func splitUsageWAL(bucket string, exact, prefixes []string, persist func([]byte)
 				return err
 			}
 			if len(data) <= walBytes {
-				if err = persist(data); err != nil {
+				if err = persist(records, data); err != nil {
 					return err
 				}
 				exact, prefixes = exact[a:], prefixes[n-a:]

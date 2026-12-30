@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"time"
 )
@@ -26,7 +27,25 @@ func (s *usageSystem) owner(ctx context.Context) (capacityOwner, error) {
 }
 
 func (s *usageSystem) claim(ctx context.Context) (context.Context, error) {
-	c, unlock, e := s.lock(ctx, "owner", false)
+	acquire := ctx
+	if s.pending != nil {
+		// Drain old permits before publishing a new owner. This lock is never
+		// held exclusively across a listing, replay or checkpoint export.
+		barrier, release, e := s.lock(ctx, "admission", false)
+		if e != nil {
+			return nil, e
+		}
+		defer release()
+		acquire = barrier
+		prev, e := s.owner(barrier)
+		if e != nil && !errors.Is(e, errConfigNotFound) {
+			return nil, e
+		}
+		if e = s.preparePending(prev); e != nil {
+			return nil, e
+		}
+	}
+	c, unlock, e := s.lock(acquire, "owner", false)
 	if e != nil {
 		return nil, e
 	}
@@ -35,6 +54,9 @@ func (s *usageSystem) claim(ctx context.Context) (context.Context, error) {
 	raw, _ := json.Marshal(owner)
 	if e = saveConfig(c, s.api, capacityOwnerPath, raw); e != nil {
 		return nil, e
+	}
+	if s.pending != nil {
+		s.pending.accepting.Store(&owner)
 	}
 	return context.WithValue(ctx, capacityTermKey{}, owner), nil
 }
@@ -91,13 +113,20 @@ func (s *usageSystem) lead(ctx context.Context) {
 
 func (s *usageSystem) serveTerm(ctx context.Context) {
 	o := ctx.Value(capacityTermKey{}).(capacityOwner)
+	if s.pending != nil {
+		defer s.stopAdmission(o)
+	}
 	s.recovering.Store(&o)
 	defer s.recovering.Store(nil)
 	// Recover every bucket before allowing physical deletes.
 	for ctx.Err() == nil {
 		e := s.restoreAll(ctx)
 		if e == nil {
-			_, e = s.drain(ctx)
+			if s.pending != nil {
+				e = s.markReady(ctx, o)
+			} else {
+				_, e = s.drain(ctx)
+			}
 		}
 		if e == nil {
 			break
@@ -134,6 +163,12 @@ func (s *usageSystem) serveTerm(ctx context.Context) {
 			c, cancel := context.WithCancel(ctx)
 			defer context.AfterFunc(req.ctx, cancel)()
 			defer cancel()
+			if s.pending != nil {
+				if e := s.sealPending(c, o); e != nil {
+					scannerLogIf(c, e)
+					return
+				}
+			}
 			buckets, e := s.api.ListBuckets(c, BucketOptions{})
 			if e != nil {
 				scannerLogIf(c, e)

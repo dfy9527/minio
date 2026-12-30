@@ -31,11 +31,9 @@ func (s *usageSystem) invalidateHints(bucket string, keys []string, prefix bool,
 	h := &s.hints
 	h.Lock()
 	defer h.Unlock()
-	if prefix || len(h.items) >= 4*capacityBatchSize {
+	if prefix {
 		clear(h.items)
-		if prefix {
-			return
-		}
+		return
 	}
 	for _, key := range keys {
 		delete(h.items, hintKey{bucket, key})
@@ -44,7 +42,15 @@ func (s *usageSystem) invalidateHints(bucket string, keys []string, prefix bool,
 		if h.items == nil {
 			h.items = make(map[hintKey]usageHint)
 		}
-		h.items[hintKey{bucket, keys[0]}] = usageHint{id: id, term: s.leader.Load()}
+		// A miss is resolved from object metadata. Evict just one hint,
+		// not every in-flight upload when the cache reaches its bound.
+		if len(h.items) >= 4*capacityBatchSize {
+			for k := range h.items {
+				delete(h.items, k)
+				break
+			}
+		}
+		h.items[hintKey{bucket, strings.Clone(keys[0])}] = usageHint{id: id, term: s.leader.Load()}
 	}
 }
 
@@ -98,22 +104,10 @@ type usageSegment struct {
 }
 
 func (s *usageSystem) readSegment(ctx context.Context, name string) ([]usageRecord, error) {
-	// Try a single distributed quorum round. A failed probe never authorizes
-	// reading or acknowledging the segment; the next pass will retry it.
-	l := s.api.NewNSLock(minioMetaBucket, "dir-usage/v1/locks/batch/"+strings.TrimPrefix(name, usageWAL))
-	budget := 5 * time.Millisecond
-	if globalIsDistErasure {
-		budget = time.Second
-	}
-	probe := newDynamicTimeoutWithOpts(dynamicTimeoutOpts{timeout: budget, minimum: budget, retryInterval: -1})
-	c, err := l.GetRLock(ctx, probe)
-	if err != nil {
-		if errors.Is(err, OperationTimedOut{}) {
-			return nil, ctx.Err()
-		}
+	ok, err := s.segmentDone(ctx, strings.TrimPrefix(name, usageWAL))
+	if !ok || err != nil {
 		return nil, err
 	}
-	l.RUnlock(c)
 	data, err := readConfig(ctx, s.api, name)
 	if errors.Is(err, errConfigNotFound) {
 		return nil, nil
@@ -272,4 +266,24 @@ next:
 		}
 	}
 	return len(ack), failed
+}
+
+func (s *usageSystem) segmentDone(ctx context.Context, id string) (bool, error) {
+	// Try a single distributed quorum round. A failed probe never authorizes
+	// reading or acknowledging the segment; the next pass will retry it.
+	l := s.api.NewNSLock(minioMetaBucket, "dir-usage/v1/locks/batch/"+id)
+	budget := 5 * time.Millisecond
+	if globalIsDistErasure {
+		budget = time.Second
+	}
+	probe := newDynamicTimeoutWithOpts(dynamicTimeoutOpts{timeout: budget, minimum: budget, retryInterval: -1})
+	c, err := l.GetRLock(ctx, probe)
+	if err != nil {
+		if errors.Is(err, OperationTimedOut{}) {
+			return false, ctx.Err()
+		}
+		return false, err
+	}
+	l.RUnlock(c)
+	return true, nil
 }

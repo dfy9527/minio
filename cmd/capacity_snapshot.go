@@ -13,6 +13,7 @@ import (
 // Fixed slots are reused. Only a completed, matching descriptor is trusted;
 // interruption, corruption or a newer mutation falls back to listing objects.
 type capacityTransfer struct {
+	Term   string
 	Head   string
 	Hashes []string
 }
@@ -36,6 +37,13 @@ func (s *usageSystem) checkpoint(ctx context.Context, bucket string) error {
 	}
 	b := t.local
 	transfer := capacityTransfer{Head: b.head}
+	if s.pending != nil {
+		term, ok := ctx.Value(capacityTermKey{}).(capacityOwner)
+		if !ok || s.pending.accepting.Load() != nil || b.head == "" {
+			return errServerNotInitialized
+		}
+		transfer.Term = term.Term
+	}
 	snap := b.db.NewSnapshot()
 	defer snap.Close()
 	it, e := snap.NewIter(&pebble.IterOptions{LowerBound: []byte(b.prefix + "d"), UpperBound: []byte(bucket + "\x01")})
@@ -96,6 +104,9 @@ func (t *usageTxn) importTransfer(b *bucketIndex, head string) error {
 	}
 	var desc capacityTransfer
 	if json.Unmarshal(raw, &desc) != nil || desc.Head != head {
+		return errCapacityCorrupt
+	}
+	if t.sys.pending != nil && (head == "" || t.transferTerm == "" || desc.Term != t.transferTerm) {
 		return errCapacityCorrupt
 	}
 	for i, hash := range desc.Hashes {

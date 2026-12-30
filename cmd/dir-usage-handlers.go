@@ -135,7 +135,6 @@ func (a adminAPIHandlers) DirectoryUsageHandler(w http.ResponseWriter, r *http.R
 		}
 		t, err := s.open(locked, q.Bucket)
 		if err == nil {
-			manifest = t.manifest
 			out[i] = dirUsageResult{Bucket: q.Bucket, Status: "uninitialized"}
 			if t.manifest.Generation != "" {
 
@@ -152,6 +151,10 @@ func (a adminAPIHandlers) DirectoryUsageHandler(w http.ResponseWriter, r *http.R
 					out[i].Items = append(out[i].Items, dirUsageItem{p, v.Bytes, v.Count})
 				}
 			}
+		}
+		if err == nil {
+			err = t.queryRevision()
+			manifest = t.manifest
 		}
 		release()
 		if err != nil {

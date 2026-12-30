@@ -193,7 +193,7 @@ func newErasureServerPools(ctx context.Context, endpointServerPools EndpointServ
 	})
 
 	if enableUsage.Load() {
-		usage := newUsageSystem(z)
+		usage := newPendingUsage(z)
 		if err := usage.setIndexPath(globalEndpoints.LocalDisksPaths()); err != nil {
 			return nil, err
 		}
