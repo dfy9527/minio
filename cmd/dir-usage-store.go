@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/minio/minio/internal/logger"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -296,11 +298,27 @@ func (s *usageSystem) refreshKeys(ctx context.Context, bucket string, keys map[s
 			values = append(values, result{key: k})
 		}
 	}
+	// A map loses the ordered pending iterator's locality.
+	slices.SortFunc(values, func(a, b result) int { return strings.Compare(a.key, b.key) })
+	saved := make(map[string]*completionHint)
+	for _, r := range t.ack {
+		if r.hint != nil && ids[r.key] == r.id {
+			saved[r.key] = r.hint
+		}
+	}
+	started := time.Now()
+	memory, disk := 0, 0
 	var reads errgroup.Group
 	reads.SetLimit(8)
 	for i := range values {
 		k := values[i].key
-		if v, ok := s.takeHint(bucket, k, ids[k]); ok {
+		v, ok := s.takeHint(bucket, k, ids[k])
+		cached := ok
+		if hint := saved[k]; !ok && s.validCompletion(bucket, k, hint) {
+			v = usageValue{Count: 1, Bytes: hint.Size, ObjectTime: hint.Stamp}
+			ok = true
+		}
+		if ok {
 			// Only a deletion covering this key affects its cutoff.
 			task, _, e := t.boundary(k)
 			if e != nil {
@@ -308,6 +326,11 @@ func (s *usageSystem) refreshKeys(ctx context.Context, bucket string, keys map[s
 			}
 			if task.Cutoff == 0 {
 				values[i].value = v
+				if cached {
+					memory++
+				} else {
+					disk++
+				}
 				continue
 			}
 		}
@@ -339,6 +362,7 @@ func (s *usageSystem) refreshKeys(ctx context.Context, bucket string, keys map[s
 	if err := reads.Wait(); err != nil {
 		return err
 	}
+	indexed := time.Now()
 	for _, item := range values {
 		if item.value.Pending {
 			if err := t.set(item.key, usageValue{}); err != nil {
@@ -351,7 +375,15 @@ func (s *usageSystem) refreshKeys(ctx context.Context, bucket string, keys map[s
 			return e
 		}
 	}
-	return t.publish()
+	publishing := time.Now()
+	err = t.publish()
+	if p := s.pending; p != nil && time.Since(started) >= time.Second {
+		now := time.Now()
+		if last := p.lastSlow.Load(); now.Unix()-last >= 30 && p.lastSlow.CompareAndSwap(last, now.Unix()) {
+			logger.Info("Capacity refresh keys=%d memoryHints=%d diskHints=%d objectReads=%d resolve=%s index=%s publish=%s", len(values), memory, disk, len(values)-memory-disk, indexed.Sub(started), publishing.Sub(indexed), now.Sub(publishing))
+		}
+	}
+	return err
 }
 
 func (s *usageSystem) exclusive(ctx context.Context, bucket string) (context.Context, func(), error) {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/bloom"
 	"github.com/cockroachdb/pebble/vfs"
 )
 
@@ -96,6 +97,8 @@ func (i *capacityIndex) openDB() error {
 		cache := pebble.NewCache(128 << 20)
 		defer cache.Unref()
 		opts := &pebble.Options{Cache: cache, MemTableSize: 16 << 20, MemTableStopWritesThreshold: 3, MaxConcurrentCompactions: func() int { return 1 }}
+		// Subsequent levels inherit this policy. Existing SSTs gain it on compaction.
+		opts.Levels = []pebble.LevelOptions{{FilterPolicy: bloom.FilterPolicy(10), FilterType: pebble.TableFilter}}
 		dir := i.dir
 		if dir == "" {
 			opts.FS = vfs.NewMem()

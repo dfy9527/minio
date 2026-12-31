@@ -22,6 +22,7 @@ type hintKey struct{ bucket, key string }
 type usageHints struct {
 	sync.Mutex
 	items map[hintKey]usageHint
+	completionCache
 }
 
 func (s *usageSystem) invalidateHints(bucket string, keys []string, prefix bool, id string) {
@@ -33,10 +34,15 @@ func (s *usageSystem) invalidateHints(bucket string, keys []string, prefix bool,
 	defer h.Unlock()
 	if prefix {
 		clear(h.items)
+		h.epoch++
+		clear(h.dirty)
 		return
 	}
 	for _, key := range keys {
 		delete(h.items, hintKey{bucket, key})
+		if h.versions != nil {
+			h.versions[hintSlot(bucket, key)]++
+		}
 	}
 	if len(keys) == 1 && id != "" {
 		if h.items == nil {
@@ -78,6 +84,9 @@ func rememberUsage(ctx context.Context, o ObjectInfo) {
 	if r.id == id {
 		r.value = v
 		h.items[k] = r
+		if s.pending != nil && r.term != nil && r.term == s.leader.Load() && v.Count == 1 && v.ObjectTime > 0 {
+			h.enqueue(k, r)
+		}
 	}
 }
 

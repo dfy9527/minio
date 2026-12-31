@@ -34,6 +34,7 @@ type pendingStore struct {
 	cursor    string
 	end       string
 	queued    atomic.Int64
+	lastSlow  atomic.Int64
 	rpc       chan struct{}
 }
 
@@ -53,6 +54,7 @@ type pendingAckKey struct{}
 type pendingEntry struct {
 	raw, id, key string
 	prefix       bool
+	hint         *completionHint
 }
 type pendingRequest struct {
 	Term, ID string
@@ -260,7 +262,14 @@ func (s *usageSystem) readPending(ctx context.Context) (string, []pendingEntry, 
 		if !validDeleteID(id) {
 			return "", nil, errCapacityCorrupt
 		}
-		entries = append(entries, pendingEntry{raw, id, key, k[0] == 'd'})
+		row := pendingEntry{raw: raw, id: id, key: key, prefix: k[0] == 'd'}
+		if suffix && len(it.Value()) != 0 && !row.prefix && !globalIsDistErasure {
+			var hint completionHint
+			if json.Unmarshal(it.Value(), &hint) == nil {
+				row.hint = &hint
+			}
+		}
+		entries = append(entries, row)
 		p.cursor = raw
 		// Each distinct ancestor may add a counter plus a copy of its path.
 		size += pendingKeySize(key)
@@ -362,6 +371,7 @@ func (s *usageSystem) retirePending(ctx context.Context, batch *pebble.Batch, ro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	s.hints.cancelCompletions(rows)
 	for _, r := range rows {
 		if e := batch.Delete([]byte(r.raw), nil); e != nil {
 			return e
@@ -371,6 +381,11 @@ func (s *usageSystem) retirePending(ctx context.Context, batch *pebble.Batch, ro
 }
 
 func (s *usageSystem) runPending(ctx context.Context) {
+	if !globalIsDistErasure {
+		done := make(chan struct{})
+		go func() { defer close(done); s.writeCompletions(ctx) }()
+		defer func() { <-done }()
+	}
 	for ctx.Err() == nil {
 		n, e := s.drainPending(ctx)
 		if e == nil && n > 0 {
